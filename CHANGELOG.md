@@ -47,6 +47,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 - **LARP-05:** the 16 MiB cap was per record, so a small hostile file could
   decompress to tens of GB. A file's records may now decompress to 256 MiB
   in total; beyond that the read fails with an error.
+- **serde_json 1.0.157** (from 1.0.154): RUSTSEC-2026-0649 (RawValue from
+  a map skipped validation) and RUSTSEC-2026-0650 (stack overflow parsing
+  untrusted input, reachable through the MCP server's request parsing).
 
 ---
 
