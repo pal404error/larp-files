@@ -13,10 +13,10 @@ use larp_memory::embed::OnnxEmbedder;
 use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, budget_preset, default_ttl, display_tags,
-    display_text_mode, find_duplicate, forget_marker, live_records, now_unix, picked_display_text,
-    read_file, read_ledger, recall_with, receipt_line, stats_text, summary_line, token_counter,
+    display_text_mode, forget_marker, live_records, now_unix, picked_display_text, read_file,
+    read_ledger, recall_with, receipt_line, stats_text, store_record, summary_line, token_counter,
     top_returned_ids, type_counts, visible_records, Filter, RecallLedgerEntry, RecallOptions,
-    Record, RecordType, Scored, TruncateMode, MMR_LAMBDA_DEFAULT,
+    Record, RecordType, RememberOutcome, Scored, TruncateMode, MMR_LAMBDA_DEFAULT,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -643,28 +643,49 @@ fn call_tool(
             let supersedes = arg_u64(args, "supersedes").unwrap_or(0);
             let tags = arg_tags(args);
             let meta = arg_meta(args);
-            // One cached read serves both checks: no duplicate storage,
-            // and a supersedes target must actually exist.
-            let records = match cache.load(file) {
-                Ok(r) => r,
-                Err(e) => return text_error(e),
-            };
-            if let Some(id) = find_duplicate(records, rtype, &text, now_unix()) {
-                return text_content(format!("already stored as #{id}"));
-            }
-            if supersedes != 0 && !records.iter().any(|r| r.id == supersedes) {
-                return text_error(format!("no such record #{supersedes}"));
-            }
             let mut record = Record::new(rtype, salience, ttl, text);
-            record.supersedes = supersedes;
             record.tags = tags;
             record.meta = meta;
-            match append_record(file, record) {
-                Ok(id) => {
+            if supersedes != 0 {
+                // A supersedes target must actually exist; that check
+                // needs a read. Explicit-supersedes records bypass the
+                // auto-merge and append directly (see plan_store).
+                let records = match cache.load(file) {
+                    Ok(r) => r,
+                    Err(e) => return text_error(e),
+                };
+                if !records.iter().any(|r| r.id == supersedes) {
+                    return text_error(format!("no such record #{supersedes}"));
+                }
+                record.supersedes = supersedes;
+                return match append_record(file, record) {
+                    Ok(id) => {
+                        cache.invalidate();
+                        vec_cache.invalidate();
+                        recall_cache.clear();
+                        text_content(format!("stored #{id}"))
+                    }
+                    Err(e) => text_error(e),
+                };
+            }
+            // One library entry point for both surfaces (#21/#22):
+            // duplicates are not stored twice, and a near-duplicate
+            // in the merge band [0.95, 1.0) is merged instead.
+            match store_record(file, record) {
+                Ok(RememberOutcome::Stored(id)) => {
                     cache.invalidate();
                     vec_cache.invalidate();
                     recall_cache.clear();
                     text_content(format!("stored #{id}"))
+                }
+                Ok(RememberOutcome::AlreadyStored(id)) => {
+                    text_content(format!("already stored as #{id}"))
+                }
+                Ok(RememberOutcome::Merged { new_id, old_id }) => {
+                    cache.invalidate();
+                    vec_cache.invalidate();
+                    recall_cache.clear();
+                    text_content(format!("merged #{old_id} into #{new_id}"))
                 }
                 Err(e) => text_error(e),
             }

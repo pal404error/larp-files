@@ -35,7 +35,12 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   `supersedes` (id this correction replaces — only corrections
   supersede), `tags` (project/namespace tags), `meta` (extensible
   key/value metadata). A near-duplicate of a live record is not stored
-  twice; the existing id is returned instead. Text is normalised on
+  twice; the existing id is returned instead. A near-duplicate scoring
+  0.95–1.0 (word-set Jaccard, any type — a fact and an episode saying
+  the same thing are duplicates) is merged instead: a correction record
+  supersedes the old one, its text is the sentence union of the old and
+  new text, and the reply is `merged #<old> into #<new>`. Exact
+  duplicates still return the existing id. Text is normalised on
   write (trimmed, blank-line runs collapsed, trailing `...`/`!!!`
   collapsed to one mark). Episodes expire after 30 days unless
   `ttl_secs` is given; facts, preferences and corrections live forever
@@ -127,9 +132,12 @@ larp index                   # build the vector index for semantic recall
 larp recall --semantic --max-tokens 2000 unpaid bill   # finds paraphrases
 larp stats        # counts, size, live vs superseded, token estimate
 larp compact      # drop expired/superseded records
+larp dedup        # dry run: duplicate clusters + vector duplicates + tokens they would save per recall (read-only)
+larp dedup --apply    # merge the clusters: 2-record clusters keep the canonical + a hidden pointer; 3+ get one distilled sentence
+larp dedup --compact  # drop merge pointers + their dead targets, saving the removed records to <file>.compacted-<ts> first
 larp verify       # CRC-check every frame (nonzero exit if torn)
 larp repair       # truncate a torn tail back to the last valid frame
-larp import-md CLAUDE.md   # one record per block, tagged by heading
+larp import-md CLAUDE.md   # one record per block, tagged by heading; re-importing adds nothing (near-duplicates skipped, across files too)
 ```
 
 ## Rules

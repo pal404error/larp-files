@@ -9,6 +9,7 @@
 //! sidecar that fails to parse, or whose header disagrees with the
 //! `.larp` file, is stale and gets rebuilt.
 
+use crate::embed::cosine;
 use crate::{get_bytes, get_uvarint, put_uvarint, read_file, Record};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -203,6 +204,54 @@ pub fn read_sidecar(path: &Path) -> Result<Option<Sidecar>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// One pair of records whose stored vectors are near-identical (#28):
+/// the lower id first, with the cosine between their first chunk
+/// vectors. A record's first chunk carries its opening text; records
+/// are usually one chunk, and a multi-chunk record's later chunks are
+/// continuations, so the first chunk is the representative vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorDuplicate {
+    pub a: u64,
+    pub b: u64,
+    pub cosine: f32,
+}
+
+/// Scan the sidecar's stored vectors pairwise for duplicates (#28):
+/// pairs whose first-chunk cosine is at or above `threshold`
+/// (0.99 in `larp dedup --dry-run`). These are duplicates the text
+/// dedup missed — same meaning, different words, e.g. a paraphrase
+/// or a word-order swap. O(n²) cosine comparisons over the records
+/// that have vectors, so this runs on demand (`larp dedup`), not on
+/// every recall. Pairs are returned best-cosine first, then by id.
+/// Records with no vectors are skipped, never flagged.
+pub fn find_vector_duplicates(sidecar: &Sidecar, threshold: f32) -> Vec<VectorDuplicate> {
+    let mut ids: Vec<u64> = sidecar
+        .vectors
+        .iter()
+        .filter(|(_, chunks)| !chunks.is_empty())
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    let mut out: Vec<VectorDuplicate> = Vec::new();
+    for (i, &a) in ids.iter().enumerate() {
+        let va = &sidecar.vectors[&a][0];
+        for &b in &ids[i + 1..] {
+            let vb = &sidecar.vectors[&b][0];
+            let c = cosine(va, vb);
+            if c >= threshold {
+                out.push(VectorDuplicate { a, b, cosine: c });
+            }
+        }
+    }
+    out.sort_by(|x, y| {
+        y.cosine
+            .total_cmp(&x.cosine)
+            .then_with(|| x.a.cmp(&y.a))
+            .then_with(|| x.b.cmp(&y.b))
+    });
+    out
 }
 
 /// Write a sidecar atomically (temp file + fsync + rename).

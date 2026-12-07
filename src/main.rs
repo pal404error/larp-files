@@ -7,13 +7,14 @@ mod mcp;
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
 use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
 use larp_memory::{
-    adaptive_budget, append_ledger_entry, append_record, budget_preset, compact, create_file,
-    default_ttl, display_tags, display_text_mode, dump_markdown, export_jsonl, find_duplicate,
-    forget_marker, hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
+    adaptive_budget, append_ledger_entry, append_record, apply_dedup, budget_preset, compact,
+    compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, display_tags,
+    display_text_mode, dump_markdown, export_jsonl, find_duplicate, forget_marker,
+    hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
     picked_display_text, read_file, read_ledger, recall_with, receipt_line, repair_file,
-    search_filtered, stats_text, tokens_report, top_returned_ids, type_counts, verify_file,
-    visible_records, Filter, RecallLedgerEntry, RecallOptions, Record, RecordType, TruncateMode,
-    MMR_LAMBDA_DEFAULT,
+    search_filtered, stats_text, store_record, tokens_report, top_returned_ids, type_counts,
+    verify_file, visible_records, Filter, RecallLedgerEntry, RecallOptions, Record, RecordType,
+    RememberOutcome, TruncateMode, MMR_LAMBDA_DEFAULT,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ fn usage() -> &'static str {
      \x20 recall [--semantic] [--two-pass] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
      \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
+     \x20 dedup [--dry-run|--apply|--compact]\n\
      \x20 stats\n\
      \x20 import <path.jsonl>|-\n\
      \x20 import-md [--type <fact|preference|episode|correction>] <path.md>\n\
@@ -317,22 +319,34 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             if text.trim().is_empty() {
                 return Err("append needs text".to_string());
             }
-            // One read serves both checks: duplicates are not stored
-            // twice, and a supersedes target must actually exist.
-            let data = read_file(file)?;
-            if let Some(id) = find_duplicate(&data.records, rtype, &text, now_unix()) {
-                println!("already stored #{id}");
+            // A supersedes target must actually exist; that check
+            // needs a read. With no explicit --supersedes, the store
+            // entry point reads the file itself: duplicates are not
+            // stored twice, and a near-duplicate in the merge band
+            // [0.95, 1.0) is merged instead (#21/#22).
+            if supersedes != 0 {
+                let data = read_file(file)?;
+                if !data.records.iter().any(|r| r.id == supersedes) {
+                    return Err(format!("no such record #{supersedes}"));
+                }
+                let mut record = Record::new(rtype, salience, ttl, text);
+                record.supersedes = supersedes;
+                record.tags = tags;
+                record.meta = meta;
+                let id = append_record(file, record)?;
+                println!("appended #{id}");
                 return Ok(());
             }
-            if supersedes != 0 && !data.records.iter().any(|r| r.id == supersedes) {
-                return Err(format!("no such record #{supersedes}"));
-            }
             let mut record = Record::new(rtype, salience, ttl, text);
-            record.supersedes = supersedes;
             record.tags = tags;
             record.meta = meta;
-            let id = append_record(file, record)?;
-            println!("appended #{id}");
+            match store_record(file, record)? {
+                RememberOutcome::Stored(id) => println!("appended #{id}"),
+                RememberOutcome::AlreadyStored(id) => println!("already stored #{id}"),
+                RememberOutcome::Merged { new_id, old_id } => {
+                    println!("merged #{old_id} into #{new_id}")
+                }
+            }
             Ok(())
         }
         "list" => {
@@ -658,6 +672,57 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             println!("compacted: {live_before} live -> {kept} records kept");
             Ok(())
         }
+        "dedup" => {
+            // Section C (#23/#28/#29/#30). Exactly one of the three
+            // modes; bare `larp dedup` is a dry run — the safe default.
+            let dry = has_flag(rest, "--dry-run");
+            let apply = has_flag(rest, "--apply");
+            let compact_flag = has_flag(rest, "--compact");
+            let modes = dry as usize + apply as usize + compact_flag as usize;
+            if modes > 1 {
+                return Err("dedup takes one mode: --dry-run, --apply or --compact".to_string());
+            }
+            if apply {
+                let report = apply_dedup(file)?;
+                println!(
+                    "dedup applied: {} clusters, {} distilled, {} pointers, {} superseded",
+                    report.clusters, report.distilled, report.pointers, report.superseded
+                );
+                return Ok(());
+            }
+            if compact_flag {
+                let report = compact_merge_tombstones(file)?;
+                match &report.backup {
+                    Some(b) => println!(
+                        "dedup compacted: {} pointers + {} targets removed, {} records kept, {} -> {} bytes, backup {}",
+                        report.pointers_removed,
+                        report.targets_removed,
+                        report.kept,
+                        report.bytes_before,
+                        report.bytes_after,
+                        b.display()
+                    ),
+                    None => println!(
+                        "dedup compacted: nothing to remove, {} records kept",
+                        report.kept
+                    ),
+                }
+                return Ok(());
+            }
+            // Dry run (default): read-only. The sidecar is read when
+            // present; a missing one only means no vector-duplicate
+            // section — the text clusters are still reported.
+            let data = read_file(file)?;
+            if data.torn {
+                eprintln!("warning: ignored a torn/corrupt tail");
+            }
+            let sidecar = read_sidecar(&sidecar_path(file)).ok().flatten();
+            print!(
+                "{}",
+                dedup_dry_run_text(&data.records, sidecar.as_ref(), now_unix())
+            );
+            Ok(())
+        }
         "stats" => {
             let data = read_file(file)?;
             if data.torn {
@@ -812,7 +877,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let mut duplicates = 0usize;
             for m in &memories {
                 let data = read_file(file)?;
-                if find_duplicate(&data.records, rtype, &m.text, now_unix()).is_some() {
+                if find_duplicate(&data.records, &m.text, now_unix()).is_some() {
                     duplicates += 1;
                     continue;
                 }

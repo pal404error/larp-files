@@ -177,6 +177,78 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   7/9, any-hit@5 8/9); the value-density diagnostic row's any-hit@5 drops
   8/9 → 6/9, because the 3-record cap cuts the density re-ordering's tail
   on short queries.
+- **Auto-merge on remember at ≥0.95 (#21):** `find_duplicate` now also
+  returns the duplicate score, and a remember (CLI append and MCP
+  `remember` share one library entry point) whose best duplicate scores
+  in [0.95, 1.0) appends a merge correction instead of the new record:
+  type correction (SPEC: only corrections supersede), superseding the
+  existing record, whose text is the sentence union of the old and new
+  text (distinct sentences from both, in order, no LLM — the P2 pattern),
+  with the new record's type preserved in `larp.merged_type` metadata.
+  The reply is `merged #<old> into #<new>`. Exact duplicates (score 1.0)
+  and duplicates below 0.95 still report "already stored".
+- **Cross-type dedup (#22):** the duplicate check no longer requires the
+  same type — a fact and an episode saying the same thing merge (≥0.95)
+  or report "already stored" (0.90–0.95, or exact) instead of both being
+  stored. `find_duplicate` drops its type argument.
+- **Near-duplicate clustering at index time (#23) and merge summaries
+  (#24):** `larp dedup --apply` groups live records into clusters
+  (word-set Jaccard ≥0.9, transitive) and merges each: a 2-record cluster
+  keeps the canonical live and appends one hidden `larp.kind=merge`
+  pointer correction superseding the member; a 3+-record cluster appends
+  one distilled record superseding the canonical plus a hidden pointer
+  per other member. Pointers carry no knowledge (`merged into #<id>`)
+  and are hidden from recall/list/stats like forget markers (stats
+  counts them on a new `merge_pointers:` line). The distilled record's
+  text is an extractive medoid sentence — the single sentence covering
+  the most of the cluster's shared terms — not LLM summarisation. There
+  is no daemon or scheduler in larp, so the merge runs on demand via
+  `larp dedup --apply` (and later `larp gc`); nothing runs on a schedule.
+- **Superseded records never reach recall (#25):** verified, not changed
+  — superseded records were already excluded by `live_records`. Pinned by
+  test + measurement: a fixture with 4 of 10 records superseded returns
+  exactly the 6 live ones from plain, semantic, and MCP `full=true`
+  recall and from `list`, and the recall's token tally equals the 6 live
+  records' token cost (the superseded 4 cost 0).
+- **Dedup across tags (#26):** verified, not changed — `find_duplicate`
+  never looked at tags. Pinned by test: the same text under different
+  tags (and different tag sets) is detected as a duplicate and merges
+  at ≥0.95.
+- **Import-time dedup across files (#27):** verified, not changed —
+  `import-md` already re-reads the destination file per candidate.
+  Pinned by test: importing the same markdown file twice adds 0 records
+  the second time, and importing a second overlapping file adds only the
+  genuinely new blocks.
+- **Duplicate embeddings flagged for merge (#28, PARTIAL):** the library
+  scans the sidecar's stored vectors pairwise (cosine ≥0.99, first chunk
+  per record, O(n²)) and `larp dedup --dry-run` lists the pairs as a
+  "vector duplicates" section. Measured with the real MiniLM model: no
+  realistic pair the text dedup misses reaches 0.99 — the highest is a
+  synonym swap at 0.9047 (word-order swaps reach 0.9475 but are already
+  caught by text Jaccard; a paraphrase measures 0.6706; only a
+  punctuation-only pair, which text dedup already catches, clears 0.99
+  at 0.9954). The threshold is deliberately NOT lowered; the scan still
+  flags legacy identical-text records (cosine 1.000) in the sidecar.
+- **`larp dedup --dry-run` (#29):** lists the duplicate clusters and
+  vector-duplicate pairs, and for each cluster reports the tokens the
+  non-canonical members would cost per recall (exact count when the
+  bundled tokenizer is available, else the chars/4 estimate) plus a
+  grand total `would save ~N tokens per recall`. Vector pairs are listed
+  but not added to the total (they may overlap a text cluster). Bare
+  `larp dedup` is a dry run. Read-only: verified by test that the file
+  is byte-identical after a dry run. Measured on the test fixture
+  (one 2-record cluster): would save ~28 tokens per recall.
+- **Compact merge tombstones (#30):** `larp dedup --compact` rewrites the
+  file without the merge pointers and their dead targets (pointer +
+  target go together; live records, forget markers, and records
+  superseded by a non-merge correction are never touched), saving the
+  removed records first to a `<file>.compacted-<ts>` backup — a valid
+  `.larp` file holding exactly the removed records (LARP-10's save-first
+  rule). Measured on the test fixture: 12 records / 1197 bytes → 5
+  records / 462 bytes (3 pointers + 4 targets removed), all live records
+  surviving with identical text/ids, backup verified to hold the 7
+  removed records. `larp gc` (#77) will call the same function later;
+  until then this is the compaction entry point.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.

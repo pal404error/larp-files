@@ -275,12 +275,68 @@ impl Record {
                 .any(|(k, v)| k == META_KIND && v == KIND_FORGET)
                 || self.text == LEGACY_FORGET_TEXT)
     }
+
+    /// True for a merge pointer (#23/#24): the correction a dedup run
+    /// appends to supersede one member of a near-duplicate cluster.
+    /// Like a forget marker it carries no knowledge of its own — its
+    /// text is just `merged into #<id>` — so it is hidden from
+    /// [`visible_records`] and never reaches recall or list. It is NOT
+    /// a forget marker: compaction (#30) treats merge pointers and
+    /// forget markers differently, so the two kinds stay distinct.
+    ///
+    /// A merged record itself (#21's sentence-union record, #24's
+    /// distilled record) is also a correction with `larp.kind=merge`,
+    /// but it carries real text and has no `larp.merged_into` entry,
+    /// so it stays visible.
+    pub fn is_merge_pointer(&self) -> bool {
+        self.rtype == RecordType::Correction
+            && self.supersedes != 0
+            && self
+                .meta
+                .iter()
+                .any(|(k, v)| k == META_KIND && v == KIND_MERGE)
+            && self.meta.iter().any(|(k, _)| k == META_MERGED_INTO)
+    }
+
+    /// True for a merged record (#21/#24): a correction with
+    /// `larp.kind=merge` that carries the merged text (sentence union
+    /// or distilled medoid sentence) instead of pointing at another
+    /// record. Merged records are live knowledge and stay visible;
+    /// only pointers are hidden.
+    pub fn is_merge_record(&self) -> bool {
+        self.rtype == RecordType::Correction
+            && self.supersedes != 0
+            && self
+                .meta
+                .iter()
+                .any(|(k, v)| k == META_KIND && v == KIND_MERGE)
+            && !self.is_merge_pointer()
+    }
 }
 
 /// Metadata key larp itself uses to label special records.
 pub const META_KIND: &str = "larp.kind";
 /// `larp.kind` value of a forget marker.
 pub const KIND_FORGET: &str = "forget";
+/// `larp.kind` value of a merge record or merge pointer (#21/#23/#24).
+pub const KIND_MERGE: &str = "merge";
+/// Metadata key on a merged record (#21/#24): the type the incoming
+/// record had before it was merged into a correction. Only corrections
+/// supersede (SPEC), so the merged record is always a correction and
+/// the original type survives here instead of in the type field.
+pub const META_MERGED_TYPE: &str = "larp.merged_type";
+/// Metadata key on a merge pointer (#23/#24): the id of the surviving
+/// record (the canonical, or the distilled record) the member merged
+/// into. Its presence is what makes a `larp.kind=merge` correction a
+/// hidden pointer rather than a visible merged record.
+pub const META_MERGED_INTO: &str = "larp.merged_into";
+/// Duplicate score at or above which a remember auto-merges instead of
+/// reporting "already stored" (#21). Exact duplicates (score 1.0)
+/// still report "already stored"; the merge band is [0.95, 1.0).
+pub const MERGE_SCORE_THRESHOLD: f64 = 0.95;
+/// Word-set Jaccard at or above which two texts count as duplicates
+/// (#21–#23): the same measure MMR (#14) uses.
+pub const DUPLICATE_JACCARD_THRESHOLD: f64 = 0.9;
 /// Text that forget markers carried before they were labelled in metadata.
 pub const LEGACY_FORGET_TEXT: &str = "forgotten via mcp";
 /// Tokens budgeted for the "… [+N…]" marker on a capped record (#9).
@@ -1279,13 +1335,15 @@ pub fn live_records(records: &[Record], now: i64) -> Vec<&Record> {
     records.iter().filter(|r| live.contains(&r.id)).collect()
 }
 
-/// Live records minus forget markers: the memories a reader should see.
-/// Search, recall, list and stats use this; liveness itself still counts
-/// the markers (see [`live_records`]).
+/// Live records minus forget markers and merge pointers: the memories
+/// a reader should see. Search, recall, list and stats use this;
+/// liveness itself still counts the markers (see [`live_records`]).
+/// Merge pointers (#23/#24) are hidden the same way forget markers
+/// are: they carry no knowledge, only a pointer to the survivor.
 pub fn visible_records(records: &[Record], now: i64) -> Vec<&Record> {
     live_records(records, now)
         .into_iter()
-        .filter(|r| !r.is_forget_marker())
+        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer())
         .collect()
 }
 
@@ -2354,29 +2412,587 @@ pub fn hybrid_recall_tagged<'a>(
     )
 }
 
-/// Find a live record of the same type whose text is a duplicate of
-/// `text`: identical after normalization, or word-set Jaccard >= 0.9.
-/// Returns the existing record's id. Used by the store entry points
-/// (CLI append, MCP remember) so the same fact is not stored twice.
-pub fn find_duplicate(records: &[Record], rtype: RecordType, text: &str, now: i64) -> Option<u64> {
+/// Find the best live duplicate of `text`: identical after
+/// normalization (score 1.0), or word-set Jaccard >= 0.9. Returns the
+/// existing record's id and its score. The best-scoring match wins,
+/// not the first hit — the auto-merge band (#21) is decided on the
+/// score, so a 0.91 hit must not shadow a 0.97 one.
+///
+/// Cross-type (#22): the comparison ignores record type, so a fact
+/// and an episode saying the same thing are duplicates. Tags are
+/// never part of the comparison (#26): the same text under two tags
+/// is still a duplicate. Only live, visible records are candidates —
+/// superseded records and merge pointers can never be "the duplicate".
+pub fn find_duplicate_scored(records: &[Record], text: &str, now: i64) -> Option<(u64, f64)> {
     let norm = tokenize(text).join(" ");
     if norm.is_empty() {
         return None;
     }
+    let mut best: Option<(u64, f64)> = None;
     for r in visible_records(records, now) {
-        if r.rtype != rtype {
-            continue;
-        }
         let other = tokenize(&r.text).join(" ");
-        if other == norm {
-            return Some(r.id);
-        }
-        // Same measure MMR (#14) uses, via the shared helper.
-        if word_set_jaccard(text, &r.text) >= 0.9 {
-            return Some(r.id);
+        let score = if other == norm {
+            1.0
+        } else {
+            // Same measure MMR (#14) uses, via the shared helper.
+            word_set_jaccard(text, &r.text)
+        };
+        if score >= DUPLICATE_JACCARD_THRESHOLD && best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((r.id, score));
         }
     }
-    None
+    best
+}
+
+/// [`find_duplicate_scored`] without the score: the existing record's
+/// id, if any. Kept for the call sites that only need the id
+/// (`import-md`); the type argument is gone — dedup is cross-type
+/// (#22), so there is no type to pass.
+pub fn find_duplicate(records: &[Record], text: &str, now: i64) -> Option<u64> {
+    find_duplicate_scored(records, text, now).map(|(id, _)| id)
+}
+
+// ---------- Dedup & merge (section C, #21–#30) ----------
+
+/// Split a text into distinct sentences, in order: the sentences of
+/// `a` first, then the sentences of `b` that are not already present.
+/// Two sentences count as the same when their word sets match
+/// (case-insensitive, punctuation-insensitive — the same normalisation
+/// dedup uses), so "Hello world!" and "hello world." collapse to one.
+/// A sentence with no words (punctuation only) keys on its raw text.
+/// No LLM: this is the P2 judge-gated merge's sentence-union pattern,
+/// reused for the #21 auto-merge.
+pub fn sentence_union(a: &str, b: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for s in split_sentences(a).into_iter().chain(split_sentences(b)) {
+        let words = tokenize(&s).join(" ");
+        let key = if words.is_empty() { s.clone() } else { words };
+        if seen.insert(key) {
+            out.push(s);
+        }
+    }
+    out.join(" ")
+}
+
+/// The correction record a #21 auto-merge appends: type correction
+/// (SPEC: only corrections supersede), superseding `old`, whose text
+/// is the sentence union of the old and new text. The new record's
+/// type is preserved in `larp.merged_type` metadata — the merged
+/// record cannot literally take the new type and still supersede.
+/// Salience is the higher of the two (the merge must not demote the
+/// survivor below either source); tags are the union of both, old
+/// order first.
+pub fn merge_correction(old: &Record, new: &Record) -> Record {
+    let mut r = Record::new(
+        RecordType::Correction,
+        old.salience.max(new.salience),
+        0,
+        sentence_union(&old.text, &new.text),
+    );
+    r.supersedes = old.id;
+    for t in old.tags.iter().chain(new.tags.iter()) {
+        if !r.tags.contains(t) {
+            r.tags.push(t.clone());
+        }
+    }
+    r.meta.push((META_KIND.to_string(), KIND_MERGE.to_string()));
+    r.meta
+        .push((META_MERGED_TYPE.to_string(), new.rtype.name().to_string()));
+    r
+}
+
+/// The correction record a dedup run appends to supersede one member
+/// of a cluster (#23/#24): it points at the surviving record and
+/// carries no knowledge of its own, so [`Record::is_merge_pointer`]
+/// hides it from recall and list. Salience 0, like a forget marker,
+/// so even a reader that does not hide pointers ranks it last.
+pub fn merge_pointer(member_id: u64, survivor_id: u64) -> Record {
+    let mut r = Record::new(
+        RecordType::Correction,
+        0.0,
+        0,
+        format!("merged into #{survivor_id}"),
+    );
+    r.supersedes = member_id;
+    r.meta.push((META_KIND.to_string(), KIND_MERGE.to_string()));
+    r.meta
+        .push((META_MERGED_INTO.to_string(), survivor_id.to_string()));
+    r
+}
+
+/// What [`plan_store`] decided for one incoming record.
+#[derive(Debug, Clone)]
+pub enum StorePlan {
+    /// No duplicate: append this record as-is.
+    Append(Record),
+    /// Duplicate below the merge band, or an exact duplicate (score
+    /// 1.0): do not store; the existing record's id.
+    AlreadyStored(u64),
+    /// Duplicate in the merge band [0.95, 1.0): append this merged
+    /// correction instead of the incoming record. The old id is the
+    /// record's `supersedes`.
+    Merge(Record),
+}
+
+/// What [`store_record`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RememberOutcome {
+    /// Appended as a new record.
+    Stored(u64),
+    /// Not stored: duplicate of this existing record.
+    AlreadyStored(u64),
+    /// Merged: the new merged record's id, and the id it supersedes.
+    Merged { new_id: u64, old_id: u64 },
+}
+
+/// Decide what storing `record` should do (#21/#22), without touching
+/// the file. The incoming text is normalised first (the append path
+/// normalises too, so the decision sees the stored form).
+///
+/// - No duplicate (or an empty text, which the append rejects) →
+///   `Append`.
+/// - Duplicate with score in [0.95, 1.0) → `Merge`, but only when the
+///   incoming record is itself mergeable: a plain record with no
+///   explicit `supersedes`. Corrections and explicit-supersedes
+///   records keep today's behaviour and report `AlreadyStored` even
+///   in the merge band — a correction's supersession is the caller's
+///   decision, not the merger's.
+/// - Any other duplicate (score 1.0, or 0.90–0.95) → `AlreadyStored`.
+pub fn plan_store(records: &[Record], mut record: Record, now: i64) -> StorePlan {
+    record.text = normalise_text(&record.text);
+    let mergeable = record.rtype != RecordType::Correction && record.supersedes == 0;
+    if let Some((id, score)) = find_duplicate_scored(records, &record.text, now) {
+        if mergeable && (MERGE_SCORE_THRESHOLD..1.0).contains(&score) {
+            if let Some(old) = records.iter().find(|r| r.id == id) {
+                return StorePlan::Merge(merge_correction(old, &record));
+            }
+        }
+        return StorePlan::AlreadyStored(id);
+    }
+    StorePlan::Append(record)
+}
+
+/// Store one record in `path` (#21/#22): the file-level entry point
+/// both the CLI append and the MCP `remember` tool call, so both
+/// surfaces auto-merge the same way. See [`plan_store`] for the
+/// decision; this only reads the file, plans, and appends once.
+pub fn store_record(path: &Path, record: Record) -> Result<RememberOutcome, String> {
+    let data = read_file(path)?;
+    match plan_store(&data.records, record, now_unix()) {
+        StorePlan::Append(r) => Ok(RememberOutcome::Stored(append_record(path, r)?)),
+        StorePlan::AlreadyStored(id) => Ok(RememberOutcome::AlreadyStored(id)),
+        StorePlan::Merge(m) => {
+            let old_id = m.supersedes;
+            let new_id = append_record(path, m)?;
+            Ok(RememberOutcome::Merged { new_id, old_id })
+        }
+    }
+}
+
+/// One near-duplicate cluster (#23): records whose pairwise word-set
+/// Jaccard is ≥0.9, grouped transitively. `canonical_id` is the
+/// lowest member id (the earliest record); `member_ids` holds every
+/// member, sorted ascending, canonical first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cluster {
+    pub canonical_id: u64,
+    pub member_ids: Vec<u64>,
+}
+
+/// Group the live, visible records into near-duplicate clusters
+/// (#23): an edge between two records when their word-set Jaccard is
+/// ≥0.9, grouped transitively (union-find), so A~B and B~C put all
+/// three together even when A~C is just under 0.9. Only clusters of
+/// size ≥2 are returned, ordered by canonical id. O(n²) Jaccard
+/// comparisons — the same cost `find_duplicate` pays per remember,
+/// but over the whole file, so this runs on demand (`larp dedup`),
+/// not on every recall.
+pub fn find_clusters(records: &[Record], now: i64) -> Vec<Cluster> {
+    let live = visible_records(records, now);
+    let n = live.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if word_set_jaccard(&live[i].text, &live[j].text) >= DUPLICATE_JACCARD_THRESHOLD {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<u64>> = HashMap::new();
+    for (i, r) in live.iter().enumerate() {
+        groups.entry(find(&mut parent, i)).or_default().push(r.id);
+    }
+    let mut clusters: Vec<Cluster> = groups
+        .into_values()
+        .filter(|ids| ids.len() >= 2)
+        .map(|mut ids| {
+            ids.sort_unstable();
+            Cluster {
+                canonical_id: ids[0],
+                member_ids: ids,
+            }
+        })
+        .collect();
+    clusters.sort_by_key(|c| c.canonical_id);
+    clusters
+}
+
+/// Extractive distillation (#24): the single sentence (medoid) that
+/// covers the most of the cluster's shared terms. A word is "shared"
+/// when it appears in at least two member texts; each distinct
+/// sentence scores the number of its distinct words that are shared,
+/// ties broken by more distinct words, then by earliest occurrence.
+/// This is sentence selection, not LLM summarisation — the distilled
+/// record's text is always a sentence drawn verbatim from the cluster.
+/// Returns an empty string when no member has a sentence.
+pub fn distill_medoid(texts: &[&str]) -> String {
+    let mut word_docs: HashMap<String, usize> = HashMap::new();
+    for t in texts {
+        let words: HashSet<String> = tokenize(t).into_iter().collect();
+        for w in words {
+            *word_docs.entry(w).or_default() += 1;
+        }
+    }
+    let shared: HashSet<&str> = word_docs
+        .iter()
+        .filter(|(_, &n)| n >= 2)
+        .map(|(w, _)| w.as_str())
+        .collect();
+    let mut best: Option<(usize, usize, String)> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in texts {
+        for s in split_sentences(t) {
+            let key = tokenize(&s).join(" ");
+            if !seen.insert(key) {
+                continue;
+            }
+            let sentence_words = tokenize(&s);
+            let words: HashSet<&str> = sentence_words.iter().map(|w| w.as_str()).collect();
+            let covered = words.intersection(&shared).count();
+            let total = words.len();
+            let better = match &best {
+                None => true,
+                Some((c, tot, _)) => covered > *c || (covered == *c && total > *tot),
+            };
+            if better {
+                best = Some((covered, total, s));
+            }
+        }
+    }
+    best.map(|(_, _, s)| s).unwrap_or_default()
+}
+
+/// What a `larp dedup --apply` run did.
+#[derive(Debug, Clone, Default)]
+pub struct DedupReport {
+    /// Clusters found (size ≥2).
+    pub clusters: usize,
+    /// Size-3+ clusters distilled into one medoid record (#24).
+    pub distilled: usize,
+    /// Merge pointers appended (#23/#24).
+    pub pointers: usize,
+    /// Cluster members superseded (canonicals by distilled records,
+    /// other members by pointers).
+    pub superseded: usize,
+}
+
+/// Apply the dedup merge (#23/#24) to the file: for each cluster,
+/// size-2 keeps the canonical live and appends one hidden merge
+/// pointer superseding the member; size-3+ appends one distilled
+/// medoid-sentence record superseding the canonical, plus a hidden
+/// pointer per other member. Nothing is rewritten or deleted — every
+/// merge is a new correction record, so the old text stays in the
+/// file for audit and the merge is reversible by forgetting the
+/// pointer/distilled record. Returns what the run did.
+pub fn apply_dedup(path: &Path) -> Result<DedupReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let clusters = find_clusters(&data.records, now);
+    let by_id: HashMap<u64, &Record> = data.records.iter().map(|r| (r.id, r)).collect();
+    let mut report = DedupReport {
+        clusters: clusters.len(),
+        ..Default::default()
+    };
+    for cluster in &clusters {
+        if cluster.member_ids.len() == 2 {
+            let member = cluster.member_ids[1];
+            append_record(path, merge_pointer(member, cluster.canonical_id))?;
+            report.pointers += 1;
+            report.superseded += 1;
+        } else {
+            let texts: Vec<&str> = cluster
+                .member_ids
+                .iter()
+                .filter_map(|id| by_id.get(id).map(|r| r.text.as_str()))
+                .collect();
+            let canonical = by_id[&cluster.canonical_id];
+            let mut distilled = Record::new(
+                RecordType::Correction,
+                cluster
+                    .member_ids
+                    .iter()
+                    .filter_map(|id| by_id.get(id).map(|r| r.salience))
+                    .fold(0.0f32, f32::max),
+                0,
+                distill_medoid(&texts),
+            );
+            distilled.supersedes = cluster.canonical_id;
+            distilled.tags = canonical.tags.clone();
+            distilled
+                .meta
+                .push((META_KIND.to_string(), KIND_MERGE.to_string()));
+            distilled.meta.push((
+                META_MERGED_TYPE.to_string(),
+                canonical.rtype.name().to_string(),
+            ));
+            let distilled_id = append_record(path, distilled)?;
+            report.distilled += 1;
+            report.superseded += 1;
+            for member in cluster.member_ids.iter().skip(1) {
+                append_record(path, merge_pointer(*member, distilled_id))?;
+                report.pointers += 1;
+                report.superseded += 1;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// One cluster in a [`DedupDryRun`]: the canonical that would survive
+/// and the tokens the other members would cost per recall.
+#[derive(Debug, Clone)]
+pub struct DedupClusterReport {
+    pub canonical_id: u64,
+    pub member_ids: Vec<u64>,
+    /// Sum of the non-canonical members' token costs, exact count
+    /// when the bundled tokenizer is available, else the chars/4
+    /// estimate — the same measure the recall budget uses.
+    pub tokens_saved: usize,
+}
+
+/// What `larp dedup --dry-run` (#29) found: duplicate clusters and
+/// vector-duplicate pairs, and the tokens the clusters would save
+/// per recall. Vector pairs are listed but NOT added to the total:
+/// a pair the text dedup missed may still overlap a text cluster,
+/// and counting it twice would overstate the saving.
+#[derive(Debug, Clone, Default)]
+pub struct DedupDryRun {
+    pub clusters: Vec<DedupClusterReport>,
+    pub vector_pairs: Vec<sidecar::VectorDuplicate>,
+    pub total_tokens_saved: usize,
+}
+
+/// Tokens one record costs in a recall: the exact count when the
+/// bundled tokenizer is available, else the chars/4 estimate
+/// ([`Record::est_tokens`]).
+pub fn record_recall_tokens(record: &Record) -> usize {
+    token_counter().count(&record.text)
+}
+
+/// Compute a [`DedupDryRun`] without touching the file (#29).
+/// `sidecar` is `None` when no `.vec` exists — vector duplicates
+/// are then simply absent, and the caller says so.
+pub fn dedup_dry_run(
+    records: &[Record],
+    sidecar: Option<&sidecar::Sidecar>,
+    now: i64,
+) -> DedupDryRun {
+    let by_id: HashMap<u64, &Record> = records.iter().map(|r| (r.id, r)).collect();
+    let mut out = DedupDryRun::default();
+    for cluster in find_clusters(records, now) {
+        let tokens_saved: usize = cluster
+            .member_ids
+            .iter()
+            .skip(1)
+            .filter_map(|id| by_id.get(id).map(|r| record_recall_tokens(r)))
+            .sum();
+        out.total_tokens_saved += tokens_saved;
+        out.clusters.push(DedupClusterReport {
+            canonical_id: cluster.canonical_id,
+            member_ids: cluster.member_ids,
+            tokens_saved,
+        });
+    }
+    if let Some(s) = sidecar {
+        out.vector_pairs = sidecar::find_vector_duplicates(s, VECTOR_DUPLICATE_COSINE);
+    }
+    out
+}
+
+/// Cosine at or above which two sidecar vectors count as duplicates
+/// (#28). Deliberately high: MiniLM gives near-identical vectors to
+/// paraphrases, so a lower threshold would flag records the text
+/// dedup already handles.
+pub const VECTOR_DUPLICATE_COSINE: f32 = 0.99;
+
+/// Render a [`DedupDryRun`] as the `larp dedup --dry-run` output
+/// (#29): clusters with their per-recall token cost, vector-duplicate
+/// pairs, and the grand total. Read-only by construction — it takes
+/// already-loaded records and an optional sidecar.
+pub fn dedup_dry_run_text(
+    records: &[Record],
+    sidecar: Option<&sidecar::Sidecar>,
+    now: i64,
+) -> String {
+    let run = dedup_dry_run(records, sidecar, now);
+    let mut out = String::from("dedup dry run (no changes made):\n");
+    out.push_str(&format!("clusters: {}\n", run.clusters.len()));
+    for c in &run.clusters {
+        let members: Vec<String> = c.member_ids.iter().map(|id| format!("#{id}")).collect();
+        out.push_str(&format!(
+            "  cluster canonical #{} members {} would save {} tokens per recall\n",
+            c.canonical_id,
+            members.join(" "),
+            c.tokens_saved
+        ));
+    }
+    match sidecar {
+        None => out.push_str("vector duplicates: no sidecar — run `larp index` first\n"),
+        Some(_) => {
+            out.push_str(&format!(
+                "vector duplicates (cosine >= {}): {}\n",
+                VECTOR_DUPLICATE_COSINE,
+                run.vector_pairs.len()
+            ));
+            let by_id: HashMap<u64, &Record> = records.iter().map(|r| (r.id, r)).collect();
+            for p in &run.vector_pairs {
+                let cost = by_id
+                    .get(&p.b)
+                    .map(|r| record_recall_tokens(r))
+                    .unwrap_or(0);
+                out.push_str(&format!(
+                    "  #{} ~ #{} cosine {:.3} ({} tokens, not counted in the total — may overlap a text cluster)\n",
+                    p.a, p.b, p.cosine, cost
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "would save ~{} tokens per recall\n",
+        run.total_tokens_saved
+    ));
+    out
+}
+
+/// What a `larp dedup --compact` run (#30) did.
+#[derive(Debug, Clone, Default)]
+pub struct CompactReport {
+    /// Merge pointers removed.
+    pub pointers_removed: usize,
+    /// Dead records superseded by a merge that were removed with
+    /// their pointer/merged record.
+    pub targets_removed: usize,
+    /// Records left in the file.
+    pub kept: usize,
+    /// File bytes before / after.
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Where the removed records were saved first (a valid `.larp`
+    /// file holding exactly the removed records), or `None` when
+    /// nothing was removed.
+    pub backup: Option<PathBuf>,
+}
+
+/// Compact merge tombstones (#30): rewrite the file without the
+/// merge pointers and their dead targets. A pointer and its target go
+/// together — removing a live pointer's target alone would revive
+/// nothing (the pointer is what kills it), but removing the pointer
+/// without the target would leave a dead record behind; removing
+/// both keeps the file consistent. Dead targets of live merged
+/// records (#21's union, #24's distilled sentence) go too: their
+/// content survives in the merged record.
+///
+/// Never removed: live records, forget markers (they are not merge
+/// tombstones — leave them alone), records superseded by a non-merge
+/// correction, and dead merge pointers (a pointer superseded by a
+/// later correction may have a revived target; `larp gc` #77 owns
+/// the general case). Save-first (LARP-10's rule): the removed
+/// records are written to a `<file>.compacted-<ts>` backup — a valid
+/// `.larp` file holding exactly those records — before anything is
+/// dropped. When nothing is removable the file is left untouched and
+/// no backup is created.
+pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
+    let _guard = acquire_lock(path)?;
+    let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let data = read_file(path)?;
+    let now = now_unix();
+    let live_ids: HashSet<u64> = live_records(&data.records, now)
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    // Live merge corrections (pointers and merged records) and the
+    // dead records they supersede.
+    let live_merge_targets: HashSet<u64> = data
+        .records
+        .iter()
+        .filter(|r| live_ids.contains(&r.id) && (r.is_merge_pointer() || r.is_merge_record()))
+        .map(|r| r.supersedes)
+        .collect();
+    let mut remove: HashSet<u64> = HashSet::new();
+    for r in &data.records {
+        if r.is_forget_marker() {
+            continue;
+        }
+        // A live merge pointer goes with its dead target; a dead
+        // record superseded by a live merged record goes with it.
+        let live_pointer = r.is_merge_pointer() && live_ids.contains(&r.id);
+        let dead_target = !live_ids.contains(&r.id) && live_merge_targets.contains(&r.id);
+        if live_pointer || dead_target {
+            remove.insert(r.id);
+        }
+    }
+    let pointers_removed = data
+        .records
+        .iter()
+        .filter(|r| remove.contains(&r.id) && r.is_merge_pointer())
+        .count();
+    let targets_removed = remove.len() - pointers_removed;
+    if remove.is_empty() {
+        return Ok(CompactReport {
+            kept: data.records.len(),
+            bytes_before,
+            bytes_after: bytes_before,
+            ..Default::default()
+        });
+    }
+    let removed: Vec<&Record> = data
+        .records
+        .iter()
+        .filter(|r| remove.contains(&r.id))
+        .collect();
+    let mut backup_bytes = header_bytes();
+    for r in &removed {
+        backup_bytes.extend_from_slice(&encode_frame_v3(r)?);
+    }
+    let backup = save_sibling_backup(path, "compacted", &backup_bytes)?;
+    let kept: Vec<Record> = data
+        .records
+        .iter()
+        .filter(|r| !remove.contains(&r.id))
+        .cloned()
+        .collect();
+    let kept_len = kept.len();
+    write_file_inner(path, &kept)?;
+    let bytes_after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(CompactReport {
+        pointers_removed,
+        targets_removed,
+        kept: kept_len,
+        bytes_before,
+        bytes_after,
+        backup: Some(backup),
+    })
 }
 
 // ---------- Maintenance ----------
@@ -2407,10 +3023,11 @@ pub fn compact(path: &Path) -> Result<usize, String> {
 pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
     let all_live = live_records(records, now);
     let markers = all_live.iter().filter(|r| r.is_forget_marker()).count();
-    let live: Vec<&Record> = all_live
-        .into_iter()
-        .filter(|r| !r.is_forget_marker())
-        .collect();
+    // Merge pointers (#23/#24) are live corrections, but like forget
+    // markers they carry no knowledge — they are counted on their own
+    // line, not as live memories and not as superseded records.
+    let pointers = all_live.iter().filter(|r| r.is_merge_pointer()).count();
+    let live: Vec<&Record> = visible_records(records, now);
     let total = records.len();
     let mut by_type = [0usize; 4];
     for r in &live {
@@ -2429,11 +3046,12 @@ pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
          live_records: {}\n\
          superseded_or_expired: {}\n\
          forget_markers: {markers}\n\
+         merge_pointers: {pointers}\n\
          live_by_type: fact={} preference={} episode={} correction={}\n\
          live_tokens_est: {tokens}\n\
          live_range_ts: {range}",
         live.len(),
-        total - live.len() - markers,
+        total - live.len() - markers - pointers,
         by_type[0],
         by_type[1],
         by_type[2],
@@ -2736,7 +3354,19 @@ pub struct RepairReport {
 /// decode, makes every later (valid) record part of the tail. Keeping a
 /// copy means repair can never be the step that destroys them.
 fn save_removed_tail(path: &Path, tail: &[u8]) -> Result<PathBuf, String> {
-    let base = format!("{}.torn-{}", path.display(), now_unix());
+    save_sibling_backup(path, "torn", tail)
+}
+
+/// Copy bytes a repair or compaction is about to cut off into a sibling
+/// file `<file>.<tag>-<unix_ts>[-n]`, created exclusively (never
+/// overwriting). The bytes are not always a crash fragment: a single
+/// corrupt frame in the middle of a file, or a frame that passes its
+/// CRC but does not decode, makes every later (valid) record part of
+/// the tail; and a compaction drops records whose content only
+/// survives in a merged record. Keeping a copy means repair and
+/// compaction can never be the step that destroys them.
+fn save_sibling_backup(path: &Path, tag: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let base = format!("{}.{}-{}", path.display(), tag, now_unix());
     for n in 0..100u32 {
         let candidate = if n == 0 {
             PathBuf::from(&base)
@@ -2752,7 +3382,7 @@ fn save_removed_tail(path: &Path, tail: &[u8]) -> Result<PathBuf, String> {
         }
         match opts.open(&candidate) {
             Ok(mut f) => {
-                f.write_all(tail).map_err(|e| e.to_string())?;
+                f.write_all(bytes).map_err(|e| e.to_string())?;
                 f.sync_data().map_err(|e| e.to_string())?;
                 return Ok(candidate);
             }
