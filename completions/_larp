@@ -6,6 +6,8 @@ _larp() {
   commands=(
     'append:Append a memory record'
     'list:List records'
+    'get:Show whole records by id'
+    'forget:Supersede a record by id'
     'dump:Render records as Markdown'
     'search:Search live records'
     'recall:Recall within a token budget'
@@ -31,8 +33,8 @@ _larp() {
     args)
       case $words[2] in
         append) _arguments '--type[type]:type:(fact preference episode correction)' '--salience[salience]' '--ttl[TTL seconds]' '--supersedes[superseded id]' ;;
-        recall) _arguments '--max-tokens[max tokens]' '--semantic[semantic recall]' '--tag[tag]' ;;
-        search) _arguments '--semantic[semantic recall]' '--tag[tag]' ;;
+        recall) _arguments '--max-tokens[max tokens]' '--semantic[semantic recall]' '--tag[tag]' '*--type[type]:type:(fact preference episode correction)' '--max-record-chars[cap each record]' ;;
+        search) _arguments '--semantic[semantic recall]' '--tag[tag]' '*--type[type]:type:(fact preference episode correction)' ;;
         index) _arguments '--force[rebuild the index]' ;;
         export) _arguments '--live[Live records only]' ;;
         init) _arguments '--client[client]:client:(claude cursor codex none)' ;;

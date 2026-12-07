@@ -37,7 +37,9 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   key/value metadata). A near-duplicate of a live record is not stored
   twice; the existing id is returned instead.
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
-  (default 2000), `tag` (restrict to one project/namespace), `semantic`
+  (default 2000), `tag` (restrict to one project/namespace), `types`
+  (e.g. `["preference", "correction"]`), `max_record_chars` (cut long
+  memories; read the rest with `get`), `semantic`
   (optional boolean, default false). With `semantic: true`, recall fuses
   BM25 with the local vector index, so it finds paraphrases with no
   shared words ("unpaid bill" for an unpaid-invoice record). Use it when
@@ -51,7 +53,10 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   to BM25 with a note when the model or index is unavailable.
 - `forget` — supersede a memory by id. The old record stays in the file
   for audit; it just stops being live. Forgetting a correction revives
-  the record it replaced.
+  the record it replaced. The marker it writes is hidden from recall.
+- `get` — whole memories by id (`ids`), e.g. one that recall cut short.
+- Keep each memory short (a few sentences). Put long plans in a file
+  and remember the path; long memories crowd out everything else.
 - `list` — list live memories (`limit`, default 100).
 - `stats` — counts, size, live vs superseded, token estimate.
 

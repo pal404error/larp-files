@@ -12,6 +12,44 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 
 ---
 
+## [1.5.0] — 2026-12-07
+
+### Added
+- **Recall by type:** `recall`/`search --type <t>` (repeatable) and the MCP
+  `recall` argument `types` restrict results to record types, e.g. all
+  preferences and corrections whatever else ranks higher.
+- **Cap long memories in recall:** `recall --max-record-chars <n>` and the
+  MCP argument `max_record_chars` show at most n characters of each record,
+  with a marker (`… [+N chars; full text: larp get <id>]`), and budget
+  tokens for the shown length. One long note no longer fills the whole
+  budget and pushes every other memory out.
+- **`larp get <id>...`** and the MCP tool **`get(ids)`**: whole records by
+  id, marked when superseded or expired.
+- **`larp forget <id>`** on the CLI (it was MCP only).
+- Library: `Filter`, `RecallOptions`, `recall_with`, `search_filtered`,
+  `hybrid_search_filtered`, `visible_records`, `forget_marker`,
+  `display_text`, `Record::is_forget_marker`, `Record::est_tokens_capped`.
+
+### Changed
+- **Forget markers are hidden.** `forget` used to append a correction with
+  salience 1.0 and the text "forgotten via mcp", which then ranked first in
+  every empty-query recall (for example a session-start recall) and counted
+  as a live correction. Markers now carry `larp.kind=forget` and salience
+  0, and search, recall, list, duplicate checks and the live counts in
+  `stats` skip them (old "forgotten via mcp" markers included). `stats`
+  reports them on a new `forget_markers` line. Liveness is unchanged:
+  forgetting a marker still revives the record.
+
+### Fixed
+- **LARP-10:** an append after mid-file damage truncated every later valid
+  record with no copy. The cut bytes are now saved to `<file>.torn-<ts>`
+  first (also when migrating a damaged v1/v2 file).
+- **LARP-05:** the 16 MiB cap was per record, so a small hostile file could
+  decompress to tens of GB. A file's records may now decompress to 256 MiB
+  in total; beyond that the read fails with an error.
+
+---
+
 ## [1.4.0] — 2026-11-24
 
 ### Added

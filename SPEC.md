@@ -62,7 +62,9 @@ v1/v2 records have no tags or metadata; they read as empty.
   payload means a torn write: readers stop there and ignore the rest.
   Earlier records are never affected. **Appends truncate the file back
   to the last good frame before writing**, so a crash mid-write can never
-  make later appends silently unreachable or reuse ids.
+  make later appends silently unreachable or reuse ids. The bytes cut off
+  are first saved to `<file>.torn-<unix_ts>`: the bad frame may be in the
+  middle of the file, with valid records after it.
 - Whole-file rewrites (compact, import, migration) write a temp file in
   the same directory, fsync it, then rename it over the original, so a
   crash mid-rewrite leaves the old file intact. Appends fsync before
@@ -73,14 +75,24 @@ v1/v2 records have no tags or metadata; they read as empty.
   editing the file by hand.
 - Readers accept v1, v2, and v3. Writers always emit v3. Appending to a
   v1/v2 file migrates the whole file to v3 (a torn tail, if any, is
-  dropped — it was already unrecoverable). Old binaries cannot read v3.
+  dropped after being saved to `<file>.torn-<unix_ts>`). Old binaries
+  cannot read v3.
 - A single record decompressing beyond 16 MiB is rejected (zip-bomb guard)
-  and treated as a torn tail.
+  and treated as a torn tail. All compressed records of one file together
+  may decompress to at most 256 MiB; beyond that the read fails with an
+  error (not a torn tail, so no later append truncates anything).
+- Forget markers: `forget` appends a correction with salience 0, text
+  `forgot #<id>`, and metadata `larp.kind=forget`. Corrections with the text
+  `forgotten via mcp` (written by larp <= 1.4) are markers too. Markers count
+  for liveness like any correction, but search, recall, list and the live
+  counts in stats leave them out (stats reports them as `forget_markers`).
 - Recall ranking: BM25 (k1 = 1.2, b = 0.75) over whole-word matches,
   times salience, times a decay that applies to episodes only (halving
   every 90 days). Facts and preferences do not fade. Empty query ranks by
   salience (episodes decayed).
-- Token estimate: `chars/4 + 1` per record.
+- Token estimate: `ceil(chars/4) + 1` per record. When recall caps shown
+  text at `max_record_chars`, a longer record is budgeted as
+  `ceil(max_record_chars/4) + 1 + 8` (the 8 covers the cut marker).
 - The store entry points (CLI append, MCP remember) refuse near-duplicates
   of live records of the same type (identical normalized text, or word-set
   Jaccard >= 0.9) and report the existing id instead of storing twice.

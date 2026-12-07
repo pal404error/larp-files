@@ -79,6 +79,8 @@ larp append --type fact --tag project --meta source=cli "uses Rust 1.99"
 # 2. Recall only what fits your token budget (scored by relevance & recency)
 larp recall --max-tokens 2000 rust
 larp recall --tag project rust       # filter by tag
+larp recall --type preference --type correction   # filter by type
+larp recall --max-record-chars 400  # cap long records; read one whole with: larp get <id>
 
 # 2b. Semantic recall (finds paraphrases BM25 misses — "unpaid bill"
 #     for an unpaid-invoice record). First run downloads a ~90 MB
@@ -88,6 +90,7 @@ larp recall --semantic --max-tokens 2000 unpaid bill
 
 # 3. Supersede a previous memory with a correction (audit history preserved)
 larp append --type correction --supersedes 1 "the user prefers rust and python"
+larp forget 2                        # or just retire it (hidden from recall)
 
 # 4. View statistics or export
 larp stats                           # counts, sizes, live vs superseded
@@ -124,10 +127,11 @@ cp completions/larp.fish ~/.config/fish/completions/
 
 ### Option A: As an MCP Server (Model Context Protocol)
 
-`larp mcp` speaks standard JSON-RPC 2.0 over stdio and exposes five tools:
+`larp mcp` speaks standard JSON-RPC 2.0 over stdio and exposes six tools:
 - `remember(text, type, salience, ttl_secs, supersedes, tags, meta)` — append a memory
-- `recall(query, max_tokens, tag, semantic)` — retrieve best memories within a token budget, optionally filtered by tag; `semantic: true` fuses BM25 with the local vector index (falls back to BM25 with a note when the model or index is unavailable)
-- `forget(id)` — supersede a memory while keeping history auditable
+- `recall(query, max_tokens, tag, types, max_record_chars, semantic)` — retrieve best memories within a token budget, optionally filtered by tag and record types; `max_record_chars` cuts long memories (marked, budgeted at the cut length) so one long note cannot fill the budget; `semantic: true` fuses BM25 with the local vector index (falls back to BM25 with a note when the model or index is unavailable)
+- `get(ids)` — whole memories by id (e.g. one recall showed cut short)
+- `forget(id)` — supersede a memory while keeping history auditable (the marker it writes is hidden from recall, list and stats)
 - `list()` — all live memories
 - `stats()` — counts, sizes, live vs superseded
 
