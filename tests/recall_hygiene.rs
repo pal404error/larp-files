@@ -225,7 +225,7 @@ fn cli_get_forget_type_and_cap() {
         out.contains("likes larp") && !out.contains("plan y"),
         "{out}"
     );
-    let (ok, out) = cli(&f, &["recall", "--max-record-chars", "20"]);
+    let (ok, out) = cli(&f, &["recall", "--full", "--max-record-chars", "20"]);
     assert!(ok, "{out}");
     // #9: short cap marker; the record line still carries #2, so `get 2`
     // below reads the rest. #1: the episode ranks second (both records

@@ -11,12 +11,15 @@ use larp_memory::sidecar::{
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, apply_dedup, budget_preset, compact,
     compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, dict_path,
-    display_tags, display_text_mode, dump_markdown, export_jsonl, find_duplicate, forget_marker,
-    hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
-    picked_display_text, read_file, read_ledger, recall_with, receipt_line, repair_file,
-    search_filtered, stats_text, store_record, tokens_report, top_returned_ids, train_dict,
-    type_counts, verify_file, visible_records, Filter, RecallLedgerEntry, RecallOptions, Record,
-    RecordType, RememberOutcome, TruncateMode, MMR_LAMBDA_DEFAULT,
+    display_tags, display_text_mode, dump_markdown, export_jsonl, extract_preferences,
+    find_duplicate, forget_marker, hybrid_search_filtered, import_jsonl, ledger_file_stat,
+    live_records, long_episode_warning, now_unix, parse_markdown, picked_display_text,
+    qa_cache_ids, read_file, read_ledger, recall_with, receipt_line, record_summary_line,
+    repair_file, search_filtered, sleep_maintenance, sleep_report_text, split_sentences,
+    stats_text, store_record, summarise_aged, summarise_session, token_counter, tokens_report,
+    top_returned_ids, train_dict, type_counts, verify_file, visible_records, Filter,
+    RecallLedgerEntry, RecallOptions, Record, RecordType, RememberOutcome, TruncateMode, META_TLDR,
+    MMR_LAMBDA_DEFAULT, SUMMARY_THRESHOLD_CHARS,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,19 +28,23 @@ fn usage() -> &'static str {
     "usage: larp [--file <path>] <command> [args]\n\
      \n\
      commands:\n\
-     \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... <text>\n\
+     \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... [--tldr <text>] <text>\n\
      \x20 list [--limit <n>] [--cursor <id>]\n\
      \x20 dump\n\
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--semantic] [--two-pass] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 summarise-session [--tag <t>] [--since <unix-ts>]\n\
+     \x20 summarise-aged\n\
+     \x20 extract-preferences [--tag <t>]\n\
+     \x20 sleep\n\
      \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
      \x20 dedup [--dry-run|--apply|--compact]\n\
      \x20 stats\n\
      \x20 import <path.jsonl>|-\n\
-     \x20 import-md [--type <fact|preference|episode|correction>] <path.md>\n\
+     \x20 import-md [--type <fact|preference|episode|correction>] [--sentence-facts] <path.md>\n\
      \x20 export [--live]\n\
      \x20 init [--client <claude|cursor|codex|none>]\n\
      \x20 verify\n\
@@ -301,6 +308,11 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     .ok_or_else(|| format!("--meta needs k=v, got '{m}'"))?;
                 meta.push((k.to_string(), v.to_string()));
             }
+            // #46: an explicit TL;DR is stored verbatim in metadata
+            // (it wins over the auto-computed one at recall time).
+            if let Some(t) = flag_value(rest, "--tldr") {
+                meta.push((META_TLDR.to_string(), t));
+            }
             let skip = [
                 "--type",
                 "--salience",
@@ -308,6 +320,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 "--supersedes",
                 "--tag",
                 "--meta",
+                "--tldr",
             ];
             let mut text_parts: Vec<String> = Vec::new();
             let mut j = 0;
@@ -322,6 +335,11 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let text = text_parts.join(" ");
             if text.trim().is_empty() {
                 return Err("append needs text".to_string());
+            }
+            // #50: a long episode earns a warning on stderr, not a
+            // rejection — stdout stays exactly `appended #<id>`.
+            if let Some(w) = long_episode_warning(rtype, &text) {
+                eprintln!("{w}");
             }
             // A supersedes target must actually exist; that check
             // needs a read. With no explicit --supersedes, the store
@@ -566,6 +584,12 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 pin_ids,
             };
             let dry_run = has_flag(rest, "--dry-run");
+            // #47: CLI recall is summary-first by default (the MCP half
+            // was #55); `--full` prints whole records, as before.
+            let full = has_flag(rest, "--full");
+            // #49: opt-in question-answering cache (exact-query match
+            // from the ledger, only while the file is unchanged).
+            let qa_cache = has_flag(rest, "--qa-cache");
             let query = query_words(
                 rest,
                 &[
@@ -590,6 +614,8 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--mmr",
                     "--chunk",
                     "--pin-top",
+                    "--full",
+                    "--qa-cache",
                 ],
             );
             let max_tokens = preset
@@ -598,6 +624,43 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
+            }
+            // #49: a cached answer short-circuits the ranking. A dry
+            // run is a probe of the ranking, so it bypasses the cache.
+            if qa_cache && !dry_run {
+                if let Some(ids) = qa_cache_ids(file, &query, now_unix()) {
+                    let mut lines: Vec<String> = vec!["(from earlier recall)".to_string()];
+                    let mut spent = 0usize;
+                    let mut types: std::collections::BTreeMap<String, usize> =
+                        std::collections::BTreeMap::new();
+                    for id in &ids {
+                        if let Some(r) = data.records.iter().find(|r| r.id == *id) {
+                            let line = record_summary_line(r, None);
+                            spent += token_counter().count_plain(&line);
+                            *types.entry(r.rtype.name().to_string()).or_insert(0) += 1;
+                            lines.push(line);
+                        }
+                    }
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    let receipt = receipt_line(spent, max_tokens, ids.len());
+                    println!("{receipt}");
+                    let entry = RecallLedgerEntry {
+                        ts: now_unix(),
+                        query: query.clone(),
+                        max_tokens,
+                        tokens_used: spent,
+                        records: ids.len(),
+                        types,
+                        record_ids: ids,
+                        file_stat: Some(ledger_file_stat(file)),
+                    };
+                    if let Err(e) = append_ledger_entry(file, &entry) {
+                        eprintln!("warning: could not write token ledger: {e}");
+                    }
+                    return Ok(());
+                }
             }
             let records = data.records;
             let (picked, used) = if semantic && two_pass {
@@ -633,11 +696,29 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     now_unix(),
                 )
             };
-            for s in &picked {
-                println!("{}", record_line_scored(s, opts.truncate));
+            // #47: summaries by default; `--full` prints whole records.
+            // A chunked record shows its chunk, not a 120-char summary
+            // of it: the chunk is already the ≤256-token minimal unit
+            // (#15), and summarising it again could drop the very match
+            // that picked it.
+            if full {
+                for s in &picked {
+                    println!("{}", record_line_scored(s, opts.truncate));
+                }
+            } else {
+                for s in &picked {
+                    match &s.chunk {
+                        Some(_) => println!("{}", record_line_scored(s, opts.truncate)),
+                        None => println!("{}", record_summary_line(s.record, Some(s.score))),
+                    }
+                }
             }
             // #94: every recall ends with a receipt — tokens spent, the
-            // budget, and how many records came back.
+            // budget, and how many records came back. The tally is the
+            // budget tally from the fill (the full/capped text), as
+            // before: it is what the ledger and the #4/#94 tests pin.
+            // Only the displayed lines shrank in summary mode; the MCP
+            // summary tally counts the shown lines instead.
             let receipt = receipt_line(used, max_tokens, picked.len());
             if dry_run {
                 // #99: same ranking and output, but labelled, and the
@@ -653,12 +734,59 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     records: picked.len(),
                     types: type_counts(&picked),
                     record_ids: picked.iter().map(|s| s.record.id).collect(),
+                    file_stat: Some(ledger_file_stat(file)),
                 };
                 if let Err(e) = append_ledger_entry(file, &entry) {
                     // The ledger never blocks a recall.
                     eprintln!("warning: could not write token ledger: {e}");
                 }
             }
+            Ok(())
+        }
+        "summarise-session" => {
+            // #42: roll a session's episodes into one summary record.
+            // Selector: --tag and/or --since <unix-ts>; both optional,
+            // and with neither given every live episode is in scope.
+            let tag = flag_value(rest, "--tag");
+            let since: Option<i64> = match flag_value(rest, "--since") {
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid value for --since: '{v}'"))?,
+                ),
+                None => None,
+            };
+            let report = summarise_session(file, tag.as_deref(), since)?;
+            match report.summary_id {
+                Some(id) => println!("summarised {} episodes into #{}", report.sources, id),
+                None => println!("no matching episodes to summarise"),
+            }
+            Ok(())
+        }
+        "summarise-aged" => {
+            // #43: replace old low-salience episodes with their first
+            // 1–2 sentences (90 days, effective salience < 0.3).
+            let report = summarise_aged(file)?;
+            println!("summarised {} aged episodes", report.summarised);
+            Ok(())
+        }
+        "extract-preferences" => {
+            // #44: mine preference sentences out of episodes (keyword
+            // heuristics, documented in the library). Extraction adds
+            // records; the source episodes stay live.
+            let tag = flag_value(rest, "--tag");
+            let report = extract_preferences(file, tag.as_deref())?;
+            println!(
+                "extracted {} preferences from {} episodes",
+                report.extracted, report.scanned
+            );
+            Ok(())
+        }
+        "sleep" => {
+            // #48: nightly maintenance — aged summarisation (#43) plus
+            // dedup-apply merging (#23/#24). Safe to run repeatedly;
+            // `larp gc` (#77) will subsume it.
+            let report = sleep_maintenance(file)?;
+            println!("{}", sleep_report_text(&report));
             Ok(())
         }
         "tokens" => {
@@ -857,10 +985,13 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 None => RecordType::Fact,
             };
             let mut src: Option<&String> = None;
+            let sentence_facts = has_flag(rest, "--sentence-facts");
             let mut j = 0;
             while j < rest.len() {
                 if rest[j] == "--type" {
                     j += 2;
+                } else if rest[j] == "--sentence-facts" {
+                    j += 1;
                 } else if src.is_none() {
                     src = Some(&rest[j]);
                     j += 1;
@@ -880,17 +1011,29 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let mut imported = 0usize;
             let mut duplicates = 0usize;
             for m in &memories {
-                let data = read_file(file)?;
-                if find_duplicate(&data.records, &m.text, now_unix()).is_some() {
-                    duplicates += 1;
-                    continue;
+                // #45: a long block (over 500 chars) splits into one
+                // fact per sentence, so recall can take the one
+                // sentence it needs instead of the whole block. Short
+                // blocks keep today's one-record-per-block behaviour.
+                let texts: Vec<String> =
+                    if sentence_facts && m.text.chars().count() > SUMMARY_THRESHOLD_CHARS {
+                        split_sentences(&m.text)
+                    } else {
+                        vec![m.text.clone()]
+                    };
+                for text in &texts {
+                    let data = read_file(file)?;
+                    if find_duplicate(&data.records, text, now_unix()).is_some() {
+                        duplicates += 1;
+                        continue;
+                    }
+                    let mut record = Record::new(rtype, 0.5, 0, text.clone());
+                    if let Some(t) = &m.tag {
+                        record.tags.push(t.clone());
+                    }
+                    append_record(file, record)?;
+                    imported += 1;
                 }
-                let mut record = Record::new(rtype, 0.5, 0, m.text.clone());
-                if let Some(t) = &m.tag {
-                    record.tags.push(t.clone());
-                }
-                append_record(file, record)?;
-                imported += 1;
             }
             println!("imported {imported} records from {src} ({duplicates} duplicates skipped)");
             Ok(())

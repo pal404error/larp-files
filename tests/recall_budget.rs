@@ -520,6 +520,7 @@ fn head_tail_flag_on_cli() {
         &f,
         &[
             "recall",
+            "--full",
             "--max-record-chars",
             "120",
             "--truncate",
@@ -533,7 +534,10 @@ fn head_tail_flag_on_cli() {
         "{out}"
     );
     assert!(!out.contains("MIDDLE-UNIQUE-STRING"), "{out}");
-    let (ok, out) = cli(&f, &["recall", "--max-record-chars", "120", "filler"]);
+    let (ok, out) = cli(
+        &f,
+        &["recall", "--full", "--max-record-chars", "120", "filler"],
+    );
     assert!(ok, "{out}");
     assert!(
         out.contains("OPENING-MARKER") && !out.contains("CLOSING-MARKER"),

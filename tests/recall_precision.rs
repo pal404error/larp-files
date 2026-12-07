@@ -626,7 +626,10 @@ fn chunk_recall_returns_only_the_best_chunk() {
     let f = tmpfile("chunk");
     let text = long_record_text();
     append_record(&f, rec(RecordType::Fact, &text, 0.9)).unwrap();
-    let (ok, whole) = cli(&f, &["recall", "--max-tokens", "10000", "quarktarget"]);
+    let (ok, whole) = cli(
+        &f,
+        &["recall", "--full", "--max-tokens", "10000", "quarktarget"],
+    );
     assert!(ok, "{whole}");
     assert!(
         whole.contains("BLOCKONE") && whole.contains("BLOCKFIVE"),
@@ -831,6 +834,7 @@ fn top_returned_ids_ranks_by_count_then_id() {
         records: ids.len(),
         types: BTreeMap::new(),
         record_ids: ids,
+        file_stat: None,
     };
     let entries = vec![entry(vec![2, 1]), entry(vec![2]), entry(vec![3, 2])];
     assert_eq!(top_returned_ids(&entries, 2), vec![2, 1]);

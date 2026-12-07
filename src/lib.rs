@@ -330,6 +330,45 @@ pub const META_MERGED_TYPE: &str = "larp.merged_type";
 /// into. Its presence is what makes a `larp.kind=merge` correction a
 /// hidden pointer rather than a visible merged record.
 pub const META_MERGED_INTO: &str = "larp.merged_into";
+/// Metadata key holding a long episode's 2-sentence lead (#41): the
+/// lead is what recall shows; the full text stays behind `get`.
+pub const META_LEAD: &str = "larp.lead";
+/// Metadata key holding a long record's 1-line summary (#46): the
+/// first sentence, truncated to 120 characters. Recall shows it;
+/// `get` returns the full text.
+pub const META_TLDR: &str = "larp.tldr";
+/// Metadata key on a preference record mined from an episode (#44):
+/// the id of the source episode. Extraction ADDS records; the source
+/// episode stays live as history.
+pub const META_EXTRACTED_FROM: &str = "larp.extracted_from";
+/// Metadata key on a session-summary record (#42): the ids of the
+/// source episodes it replaces, comma-separated.
+pub const META_SESSION_SOURCES: &str = "larp.session_sources";
+/// `larp.kind` value of an aged-episode summary (#43) and of a
+/// session summary (#42, value `session-summary`): a correction (or,
+/// for a session summary, an episode) carrying distilled text that
+/// supersedes / replaces longer source records.
+pub const KIND_SUMMARY: &str = "summary";
+/// `larp.kind` value of a session-summary record (#42).
+pub const KIND_SESSION_SUMMARY: &str = "session-summary";
+/// Character threshold for auto-summarisation at write time (#41/#46):
+/// records over this many characters get a lead (episodes) and a
+/// TL;DR (any type).
+pub const SUMMARY_THRESHOLD_CHARS: usize = 500;
+/// Maximum characters of a TL;DR (#46): the first sentence, cut here.
+pub const TLDR_MAX_CHARS: usize = 120;
+/// Episode length at remember time that earns a warning, not a
+/// rejection (#50). The nudge is worth more than the enforcement.
+pub const EPISODE_WARN_CHARS: usize = 2000;
+/// Age after which a low-salience episode is a candidate for
+/// summarisation (#43): 90 days, the same schedule the episode
+/// salience decay halves on.
+pub const AGED_SUMMARY_DAYS: i64 = 90;
+/// Effective-salience threshold for aged summarisation (#43): an
+/// episode older than [`AGED_SUMMARY_DAYS`] whose salience after the
+/// 90-day halving decay is below this is replaced by its first 1–2
+/// sentences.
+pub const AGED_SALIENCE_THRESHOLD: f64 = 0.3;
 /// Duplicate score at or above which a remember auto-merges instead of
 /// reporting "already stored" (#21). Exact duplicates (score 1.0)
 /// still report "already stored"; the merge band is [0.95, 1.0).
@@ -577,6 +616,59 @@ pub fn display_text_mode(r: &Record, max_chars: Option<usize>, mode: TruncateMod
     }
 }
 
+/// The first `n` sentences of a text, joined with spaces (#41/#43):
+/// the extractive lead / aged summary. An empty string when the text
+/// has no sentence at all.
+pub fn first_sentences(text: &str, n: usize) -> String {
+    split_sentences(text)
+        .into_iter()
+        .take(n)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A record's effective salience for the aged-summarisation rule
+/// (#43): its stored salience times the episode decay (halves every
+/// 90 days); non-episodes do not decay, so this is just the stored
+/// salience for them.
+pub fn effective_salience(r: &Record, now: i64) -> f64 {
+    salience_for_score(r) * type_decay(r.rtype, r.timestamp, now)
+}
+
+/// Add the write-time summary metadata (#41/#46) to a record that is
+/// about to be appended. Deterministic and extractive — no model call:
+///
+/// - a non-episode record over [`SUMMARY_THRESHOLD_CHARS`]
+///   characters gets a `larp.tldr` holding its first sentence, cut to
+///   [`TLDR_MAX_CHARS`] characters;
+/// - an episode over the same threshold gets a `larp.lead` holding
+///   its first two sentences instead of an auto-TL;DR (the lead is
+///   the episode's summary; an explicit TL;DR still wins at recall
+///   time — see [`record_summary`]).
+///
+/// A TL;DR already present (e.g. an explicit `larp remember --tldr`
+/// / MCP `tldr`) is kept verbatim and never overwritten; likewise a
+/// lead already present is kept. Short records get neither. Called
+/// from [`append_record`], so the CLI and the MCP server both get it.
+fn add_summary_meta(record: &mut Record) {
+    if record.text.chars().count() <= SUMMARY_THRESHOLD_CHARS {
+        return;
+    }
+    if record.rtype != RecordType::Episode && meta_value(record, META_TLDR).is_none() {
+        let first = first_sentences(&record.text, 1);
+        let tldr: String = first.chars().take(TLDR_MAX_CHARS).collect();
+        record
+            .meta
+            .push((META_TLDR.to_string(), tldr.trim_end().to_string()));
+    }
+    if record.rtype == RecordType::Episode && meta_value(record, META_LEAD).is_none() {
+        let lead = first_sentences(&record.text, 2);
+        if !lead.is_empty() {
+            record.meta.push((META_LEAD.to_string(), lead));
+        }
+    }
+}
+
 /// Clean text at write time (#35), applied in the append path so both
 /// the CLI and the MCP `remember` store the same canonical form:
 ///
@@ -748,6 +840,14 @@ fn first_paragraph_end(text: &str) -> Option<usize> {
     None
 }
 
+/// The value of metadata key `key` on a record, if present.
+pub fn meta_value<'a>(r: &'a Record, key: &str) -> Option<&'a str> {
+    r.meta
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 /// One-line summary of a record's text, for recall that returns summaries
 /// by default: the first line, trimmed, cut to 120 characters, escaped like
 /// display text. A "…" marks a summary that left text out (a longer first
@@ -770,6 +870,66 @@ pub fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The summary recall shows for a record (#41/#46/#47): the explicit
+/// TL;DR when one was stored (verbatim, cut to 120 characters like
+/// [`summary_line`]), else the episode lead when one was stored, else
+/// the first line of the text. Everything here is extractive — a
+/// stored first sentence / first two sentences, never LLM output.
+/// The full text is always behind `get`.
+///
+/// Priority is deliberate: an episode's lead (two sentences) is its
+/// summary, so the auto-TL;DR is only computed for non-episodes (see
+/// [`add_summary_meta`]) — the lead is what an episode's recall
+/// shows. An explicit TL;DR still wins over the lead, because the
+/// caller chose it.
+pub fn record_summary(r: &Record) -> String {
+    if let Some(tldr) = meta_value(r, META_TLDR) {
+        return summary_line(tldr);
+    }
+    if let Some(lead) = meta_value(r, META_LEAD) {
+        return summary_line(lead);
+    }
+    summary_line(&r.text)
+}
+
+/// One recall line in summary form (#47): id, type, score (when
+/// ranked), salience, timestamp and the record's summary (see
+/// [`record_summary`]), never the whole text. Shared by the CLI and
+/// the MCP server so both render summaries the same way.
+pub fn record_summary_line(r: &Record, score: Option<f64>) -> String {
+    let score_part = match score {
+        Some(s) => format!(" score={s:.3}"),
+        None => String::new(),
+    };
+    format!(
+        "#{} [{}]{} salience={:.2} ts={} {}{}",
+        r.id,
+        r.rtype.name(),
+        score_part,
+        r.salience,
+        r.timestamp,
+        record_summary(r),
+        display_tags(&r.tags)
+    )
+}
+
+/// Warning for a too-long episode at remember time (#50): a nudge,
+/// not a rejection. `None` for anything that is not an episode over
+/// [`EPISODE_WARN_CHARS`] characters. Callers print it to stderr;
+/// the record is still stored.
+pub fn long_episode_warning(rtype: RecordType, text: &str) -> Option<String> {
+    if rtype != RecordType::Episode {
+        return None;
+    }
+    let n = text.chars().count();
+    if n <= EPISODE_WARN_CHARS {
+        return None;
+    }
+    Some(format!(
+        "warning: episode is {n} chars (over {EPISODE_WARN_CHARS}); consider summarising it — `larp summarise-session` rolls a session's episodes into one summary record"
+    ))
 }
 
 /// Legacy v1/v2 payload encoding (41-byte fixed header + text).
@@ -1540,6 +1700,9 @@ pub fn append_record(path: &Path, mut record: Record) -> Result<u64, String> {
     if record.text.trim().is_empty() {
         return Err("append needs text".to_string());
     }
+    // #41/#46: long records carry their lead / TL;DR in metadata, so
+    // recall can show the summary and `get` still returns the full text.
+    add_summary_meta(&mut record);
     let _guard = acquire_lock(path)?;
     append_inner(path, record)
 }
@@ -2138,7 +2301,7 @@ pub fn search_tagged<'a>(
 /// boundaries are heuristic — "e.g." splits, "3.14" does not (the digit
 /// after the dot is not whitespace) — which is fine for chunking: a
 /// wrong split only moves a chunk edge.
-fn split_sentences(text: &str) -> Vec<String> {
+pub fn split_sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = text.chars().peekable();
@@ -3112,6 +3275,381 @@ pub fn apply_dedup(path: &Path) -> Result<DedupReport, String> {
     Ok(report)
 }
 
+// ---------- Summarisation & distillation (section E, #41–#50) ----------
+//
+// Everything here is EXTRACTIVE and deterministic: first sentences,
+// medoid sentences, keyword heuristics. No model call, no new
+// dependency, no LLM summarisation anywhere in this section. A record
+// that is summarised is never rewritten in place — the summary is a
+// new record that supersedes the old one (the repo rule), so the old
+// text stays in the file for audit and the summary is reversible by
+// forgetting the summary record.
+
+/// What a `larp summarise-aged` run (#43) did.
+#[derive(Debug, Clone, Default)]
+pub struct AgedSummaryReport {
+    /// Episodes replaced by their 1–2 sentence summary.
+    pub summarised: usize,
+    /// Ids of the new summary records, in source order.
+    pub summary_ids: Vec<u64>,
+}
+
+/// Replace low-salience old episodes with a short summary (#43): a
+/// live episode older than [`AGED_SUMMARY_DAYS`] days whose effective
+/// salience (stored salience after the 90-day halving decay — see
+/// [`effective_salience`]) is below [`AGED_SALIENCE_THRESHOLD`] is
+/// superseded by a correction record carrying its first 1–2 sentences
+/// (`larp.kind=summary`). Facts, preferences, corrections, recent
+/// episodes and high-salience old episodes are untouched, and an
+/// episode whose first two sentences already ARE its whole text is
+/// skipped (summarising it would save nothing). Safe to run
+/// repeatedly: a summarised episode is superseded, so the next run
+/// does not see it, and the summary itself is a correction, not an
+/// episode, so it is never re-summarised.
+pub fn summarise_aged(path: &Path) -> Result<AgedSummaryReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let aged_cutoff = now - AGED_SUMMARY_DAYS * 86_400;
+    let mut report = AgedSummaryReport::default();
+    for r in visible_records(&data.records, now) {
+        if r.rtype != RecordType::Episode {
+            continue;
+        }
+        if r.timestamp > aged_cutoff {
+            continue;
+        }
+        if effective_salience(r, now) >= AGED_SALIENCE_THRESHOLD {
+            continue;
+        }
+        let summary = first_sentences(&r.text, 2);
+        if summary.is_empty() || summary == r.text {
+            continue;
+        }
+        let mut replacement = Record::new(RecordType::Correction, r.salience, 0, summary);
+        replacement.supersedes = r.id;
+        replacement.tags = r.tags.clone();
+        replacement
+            .meta
+            .push((META_KIND.to_string(), KIND_SUMMARY.to_string()));
+        let id = append_record(path, replacement)?;
+        report.summary_ids.push(id);
+        report.summarised += 1;
+    }
+    Ok(report)
+}
+
+/// What a `larp summarise-session` run (#42) did.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSummaryReport {
+    /// Id of the summary record, or `None` when no episode matched
+    /// (a no-op: nothing was written).
+    pub summary_id: Option<u64>,
+    /// Source episodes folded into the summary.
+    pub sources: usize,
+    /// Ids of the source episodes, in id order.
+    pub source_ids: Vec<u64>,
+}
+
+/// Roll a session's episodes into one summary record (#42). The
+/// selector is a tag and/or a time window: only live episodes
+/// carrying `tag` (when given) and written at or after `since` (a
+/// unix timestamp, when given) are collected. The summary's text is
+/// the distinct first sentence of each source episode, in id order
+/// (extractive — the session's facts survive, its blow-by-blow
+/// doesn't); it is stored as one episode record tagged
+/// `larp.kind=session-summary` with `larp.session_sources` listing
+/// the source ids, and each source is superseded by a hidden merge
+/// pointer at the summary (the sources stay in the file for audit
+/// and stay readable via `get`, they just stop being live). With no
+/// matching episode the run is a no-op: no record is written and
+/// `summary_id` is `None`.
+pub fn summarise_session(
+    path: &Path,
+    tag: Option<&str>,
+    since: Option<i64>,
+) -> Result<SessionSummaryReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let mut sources: Vec<&Record> = visible_records(&data.records, now)
+        .into_iter()
+        .filter(|r| r.rtype == RecordType::Episode)
+        .filter(|r| tag.map(|t| r.tags.iter().any(|x| x == t)).unwrap_or(true))
+        .filter(|r| since.map(|s| r.timestamp >= s).unwrap_or(true))
+        .collect();
+    sources.sort_by_key(|r| r.id);
+    if sources.is_empty() {
+        return Ok(SessionSummaryReport::default());
+    }
+    // Distinct first sentences, in source order: two episodes that
+    // open on the same sentence contribute it once.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    for r in &sources {
+        let first = first_sentences(&r.text, 1);
+        if first.is_empty() {
+            continue;
+        }
+        let key = tokenize(&first).join(" ");
+        let key = if key.is_empty() { first.clone() } else { key };
+        if seen.insert(key) {
+            parts.push(first);
+        }
+    }
+    if parts.is_empty() {
+        return Ok(SessionSummaryReport::default());
+    }
+    let text = parts.join(" ");
+    let salience = sources.iter().map(|r| r.salience).fold(0.0f32, f32::max);
+    let mut tags: Vec<String> = Vec::new();
+    for r in &sources {
+        for t in &r.tags {
+            if !tags.contains(t) {
+                tags.push(t.clone());
+            }
+        }
+    }
+    if let Some(t) = tag {
+        if !tags.contains(&t.to_string()) {
+            tags.push(t.to_string());
+        }
+    }
+    let source_ids: Vec<u64> = sources.iter().map(|r| r.id).collect();
+    let mut summary = Record::new(RecordType::Episode, salience, 0, text);
+    summary.tags = tags;
+    summary
+        .meta
+        .push((META_KIND.to_string(), KIND_SESSION_SUMMARY.to_string()));
+    summary.meta.push((
+        META_SESSION_SOURCES.to_string(),
+        source_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    ));
+    let summary_id = append_record(path, summary)?;
+    for id in &source_ids {
+        append_record(path, merge_pointer(*id, summary_id))?;
+    }
+    Ok(SessionSummaryReport {
+        summary_id: Some(summary_id),
+        sources: source_ids.len(),
+        source_ids,
+    })
+}
+
+/// A sentence that carries a preference, found by keyword heuristic
+/// (#44). The patterns are explicit and deliberately narrow — see
+/// [`extract_preferences`] — so ordinary text does not false-positive.
+fn preference_sentence(sentence: &str) -> bool {
+    // A question is never a preference, however it is phrased.
+    if sentence.trim_end().ends_with('?') {
+        return false;
+    }
+    let lower = sentence.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // "prefer(s|red)" anywhere: "prefers tea over coffee".
+    if words
+        .iter()
+        .any(|w| matches!(*w, "prefer" | "prefers" | "preferred" | "preferring"))
+    {
+        return true;
+    }
+    // "I/he/she/they/we/you like(s)/love(s)/hate(s)/dislike(s) …":
+    // the pronoun subject is what separates a preference ("I like
+    // tea") from a simile or a comparison ("looks like rain",
+    // "tastes like coffee", "a bike like mine").
+    const SUBJECTS: [&str; 7] = ["i", "he", "she", "they", "we", "you", "user"];
+    const VERBS: [&str; 8] = [
+        "like", "likes", "love", "loves", "hate", "hates", "dislike", "dislikes",
+    ];
+    for w in words.windows(2) {
+        if SUBJECTS.contains(&w[0]) && VERBS.contains(&w[1]) {
+            return true;
+        }
+    }
+    // "I always …" / "I never …": a standing habit stated by the
+    // subject. The pronoun anchor is the same guard as above — "the
+    // weather is never predictable" has no subject pronoun and does
+    // not match.
+    if words.len() >= 3 && SUBJECTS.contains(&words[0]) && matches!(words[1], "always" | "never") {
+        return true;
+    }
+    false
+}
+
+/// What a `larp extract-preferences` run (#44) did.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractReport {
+    /// Episodes scanned.
+    pub scanned: usize,
+    /// Preference records appended.
+    pub extracted: usize,
+    /// Ids of the new preference records, in source order.
+    pub ids: Vec<u64>,
+}
+
+/// Mine stable preferences out of episodes into short preference
+/// records (#44). Each episode sentence is scanned for the explicit
+/// preference patterns in [`preference_sentence`] — `prefer(s|red)`,
+/// a subject pronoun + `like(s)/love(s)/hate(s)/dislike(s)`, or a
+/// subject pronoun + `always/never` — and each matching sentence
+/// becomes one short preference record (`larp.extracted_from` naming
+/// the source episode). Extraction ADDS records: the source episode
+/// stays live as history. A sentence that is already stored as a
+/// live preference (exact or near-duplicate) is skipped, so re-running
+/// extracts nothing new. Deterministic keyword heuristics, not a
+/// model: a sentence either matches the documented patterns or it
+/// does not.
+pub fn extract_preferences(path: &Path, tag: Option<&str>) -> Result<ExtractReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let mut report = ExtractReport::default();
+    for r in visible_records(&data.records, now) {
+        if r.rtype != RecordType::Episode {
+            continue;
+        }
+        if let Some(t) = tag {
+            if !r.tags.iter().any(|x| x == t) {
+                continue;
+            }
+        }
+        report.scanned += 1;
+        for sentence in split_sentences(&r.text) {
+            if !preference_sentence(&sentence) {
+                continue;
+            }
+            // Already mined: skip, so a second run is a no-op.
+            if find_duplicate(&data.records, &sentence, now).is_some() {
+                continue;
+            }
+            let mut pref = Record::new(RecordType::Preference, r.salience, 0, sentence);
+            pref.tags = r.tags.clone();
+            pref.meta
+                .push((META_EXTRACTED_FROM.to_string(), r.id.to_string()));
+            let id = append_record(path, pref)?;
+            report.ids.push(id);
+            report.extracted += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// What a `larp sleep` run (#48) did.
+#[derive(Debug, Clone, Default)]
+pub struct SleepReport {
+    /// Aged episodes summarised (#43).
+    pub summarised_aged: usize,
+    /// Dedup clusters merged (#23/#24).
+    pub clusters: usize,
+    /// Size-3+ clusters distilled into one medoid record (#24).
+    pub distilled: usize,
+    /// Merge pointers appended (#23/#24).
+    pub pointers: usize,
+    /// Cluster members superseded.
+    pub superseded: usize,
+    /// Estimated tokens saved per recall: the aged episodes' old
+    /// text minus their summaries, plus the dedup dry-run saving
+    /// measured before the merge.
+    pub tokens_saved: usize,
+}
+
+/// Nightly maintenance (#48): aged summarisation (#43) plus
+/// dedup-apply merging (#23/#24), in one command designed to be run
+/// by cron. Safe to run repeatedly: the second run finds no aged
+/// episode left (summaries are corrections, not episodes) and no
+/// cluster left (members are superseded), so it changes nothing and
+/// reports zeros. `larp gc` (#77, a later batch) will subsume this
+/// command; until then this is the nightly entry point.
+pub fn sleep_maintenance(path: &Path) -> Result<SleepReport, String> {
+    let before = read_file(path)?;
+    let now = now_unix();
+    // Tokens the aged summaries will save: old text minus the
+    // 1–2 sentence summary, measured before the rewrite.
+    let aged_cutoff = now - AGED_SUMMARY_DAYS * 86_400;
+    let mut tokens_saved = 0usize;
+    for r in visible_records(&before.records, now) {
+        if r.rtype != RecordType::Episode
+            || r.timestamp > aged_cutoff
+            || effective_salience(r, now) >= AGED_SALIENCE_THRESHOLD
+        {
+            continue;
+        }
+        let summary = first_sentences(&r.text, 2);
+        if summary.is_empty() || summary == r.text {
+            continue;
+        }
+        tokens_saved += record_recall_tokens(r).saturating_sub(record_recall_tokens(&Record::new(
+            RecordType::Correction,
+            r.salience,
+            0,
+            summary,
+        )));
+    }
+    let dedup = dedup_dry_run(&before.records, None, now);
+    tokens_saved += dedup.total_tokens_saved;
+    let aged = summarise_aged(path)?;
+    let merged = apply_dedup(path)?;
+    Ok(SleepReport {
+        summarised_aged: aged.summarised,
+        clusters: merged.clusters,
+        distilled: merged.distilled,
+        pointers: merged.pointers,
+        superseded: merged.superseded,
+        tokens_saved,
+    })
+}
+
+/// Render a [`SleepReport`] as the `larp sleep` output (#48).
+pub fn sleep_report_text(report: &SleepReport) -> String {
+    format!(
+        "sleep: summarised {} aged episodes, merged {} clusters ({} distilled, {} pointers, {} superseded), saved ~{} tokens per recall",
+        report.summarised_aged,
+        report.clusters,
+        report.distilled,
+        report.pointers,
+        report.superseded,
+        report.tokens_saved
+    )
+}
+
+/// Look up the question-answering cache (#49): the most recent ledger
+/// entry for exactly this query string, when the file has not changed
+/// since that recall and every record it returned is still live.
+/// Returns the previously returned record ids, in recall order, or
+/// `None` when there is no usable cached answer (no entry, an entry
+/// from before file-stat tracking, a changed file, or a superseded
+/// id) — the caller then falls through to normal ranking. The file
+/// stat check is what makes the cross-session cache safe: any append
+/// changes the file's length/mtime and invalidates the cached answer.
+pub fn qa_cache_ids(path: &Path, query: &str, now: i64) -> Option<Vec<u64>> {
+    let entries = read_ledger(path);
+    let entry = entries.iter().rev().find(|e| e.query == query)?;
+    if entry.record_ids.is_empty() {
+        return None;
+    }
+    let (mtime_ns, len) = match entry.file_stat {
+        Some((m, l)) => (m, l),
+        None => return None,
+    };
+    let (cur_mtime, cur_len) = crate::sidecar::file_stat(path).ok()?;
+    if cur_mtime != mtime_ns || cur_len != len {
+        return None;
+    }
+    let data = read_file(path).ok()?;
+    let live: HashSet<u64> = live_records(&data.records, now)
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    if !entry.record_ids.iter().all(|id| live.contains(id)) {
+        return None;
+    }
+    Some(entry.record_ids.clone())
+}
+
 /// One cluster in a [`DedupDryRun`]: the canonical that would survive
 /// and the tokens the other members would cost per recall.
 #[derive(Debug, Clone)]
@@ -3438,6 +3976,19 @@ pub struct RecallLedgerEntry {
     /// them back). Old ledger lines without the field parse as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_ids: Vec<u64>,
+    /// The data file's stat (mtime nanoseconds, byte length) at the
+    /// time of this recall (#49: the question-answering cache). A
+    /// cached answer is only reused while the file's stat still
+    /// matches — any append changes it. Old ledger lines without the
+    /// field parse as `None` and never serve a cached answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_stat: Option<(u64, u64)>,
+}
+
+/// The data file's stat for a ledger entry (#49): (mtime nanoseconds
+/// since the epoch, byte length). A missing file reads as (0, 0).
+pub fn ledger_file_stat(path: &Path) -> (u64, u64) {
+    crate::sidecar::file_stat(path).unwrap_or((0, 0))
 }
 
 /// The `n` most-returned record ids across ledger entries (#19),
@@ -4120,6 +4671,7 @@ mod tests {
                 records: 2,
                 types: BTreeMap::from([("fact".to_string(), 2)]),
                 record_ids: vec![1, 2],
+                file_stat: None,
             },
             RecallLedgerEntry {
                 ts: 1_700_000_000 + 86_400,
@@ -4129,6 +4681,7 @@ mod tests {
                 records: 1,
                 types: BTreeMap::from([("episode".to_string(), 1)]),
                 record_ids: vec![3],
+                file_stat: None,
             },
             RecallLedgerEntry {
                 ts: 1_700_000_000 - 10 * 86_400,
@@ -4138,6 +4691,7 @@ mod tests {
                 records: 9,
                 types: BTreeMap::new(),
                 record_ids: vec![],
+                file_stat: None,
             },
         ];
         let now = 1_700_000_000 + 86_400;

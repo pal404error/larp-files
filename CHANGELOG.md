@@ -8,6 +8,85 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 ## [Unreleased]
 
 ### Added
+- **Summarisation & distillation, section E (#41–#50):** everything in
+  this section is EXTRACTIVE and deterministic — first sentences,
+  medoid sentences, keyword heuristics. No LLM ran, no model was
+  called, no new dependency was added.
+- **Auto-summarise long episodes at write time (#41):** an episode over
+  500 characters gets a `larp.lead` metadata entry holding its first
+  two sentences; recall shows the lead (cut to 120 characters, like
+  `summary_line`) and `get` returns the full text. Applied in the
+  shared append path, so the CLI and MCP both get it. Short episodes
+  get no lead.
+- **Rolling session summaries (#42):** `larp summarise-session [--tag
+  <tag>] [--since <unix-ts>]` collects the matching live episodes
+  (tag and/or written-at-or-after the timestamp; both optional) and
+  appends ONE episode record whose text is the distinct first
+  sentence of each source, tagged `larp.kind=session-summary` with
+  `larp.session_sources` listing the source ids; each source is
+  superseded by a hidden merge pointer at the summary (sources stay
+  in the file for audit and stay readable via `get`). With no
+  matching episode it is a no-op with a clear message.
+- **Salience-decayed summarisation (#43):** `larp summarise-aged`
+  replaces live episodes older than 90 days whose effective salience
+  (stored salience after the 90-day halving decay) is below 0.3 with
+  a correction record carrying their first 1–2 sentences
+  (`larp.kind=summary`). Facts, preferences, corrections, recent
+  episodes and high-salience old episodes are untouched, and an
+  episode whose first two sentences already are its whole text is
+  skipped. Safe to run repeatedly.
+- **Preference extraction (#44):** `larp extract-preferences [--tag
+  <tag>]` scans episode sentences for an explicit pattern list —
+  `prefer(s|red)`, a subject pronoun (`I/he/she/they/we/you/user`) +
+  `like(s)/love(s)/hate(s)/dislike(s)`, or a subject pronoun +
+  `always/never` — and appends each matching sentence as a short
+  preference record (`larp.extracted_from` naming the source
+  episode). Questions are never preferences, and the pronoun anchor
+  keeps similes ("looks like rain") and subject-less "never" from
+  false-positiving. Extraction ADDS records; the source episode stays
+  live as history. Re-running extracts nothing new.
+- **Sentence-level facts on import (#45):** `import-md
+  --sentence-facts` splits blocks over 500 characters into one fact
+  record per sentence; shorter blocks keep today's one-record-per-block
+  behaviour, and without the flag nothing changes.
+- **TL;DR field (#46):** a non-episode record over 500 characters gets
+  a `larp.tldr` metadata entry holding its first sentence, cut to 120
+  characters (episodes get the 2-sentence lead instead — the lead is
+  the episode's summary; an explicit TL;DR still wins over the lead
+  at recall time); recall's summary rendering uses the TL;DR when
+  present, falling back to the lead / first line otherwise. `larp
+  append --tldr "..."` and MCP `remember`'s `tldr` argument set it
+  verbatim.
+- **Summarise-then-recall, CLI half (#47):** CLI `larp recall` is now
+  summary-first by default, like MCP recall since #55 (which covered
+  the MCP half); `--full` prints whole records, as before. The
+  receipt still reports the budget tally from the fill (the
+  full/capped text), as before — only the displayed lines shrank;
+  the MCP summary tally counts the shown lines instead. A chunked
+  record still shows its chunk, not a 120-character summary of it:
+  the chunk is already the ≤256-token minimal unit, and summarising
+  it again could drop the match that picked it.
+- **Summarisation as a `sleep` step (#48):** `larp sleep` runs the
+  nightly maintenance — aged summarisation (#43) plus dedup-apply
+  merging (#23/#24) — and reports what it did (`summarised N aged
+  episodes, merged M clusters (… distilled, … pointers, …
+  superseded), saved ~N tokens per recall`). Safe to run repeatedly:
+  the second run changes nothing. This is the nightly-maintenance
+  entry point; `larp gc` (#77, a later batch) will subsume it.
+- **Question-answering cache (#49, opt-in):** `larp recall
+  --qa-cache` and MCP `recall` with `qa_cache: true` consult the
+  token ledger for an exact-query match first: when the same query
+  was recalled before, the file's stat (mtime + length, now recorded
+  on every ledger entry) is unchanged since, and every returned id
+  is still live, the previously returned ids' CURRENT summaries are
+  returned, marked `(from earlier recall)`, instead of re-ranking.
+  Otherwise it falls through to normal ranking. Off by default;
+  dry runs bypass the cache.
+- **Soft cap on episode length at remember time (#50):** an episode
+  over 2000 characters earns a warning on stderr (naming the length
+  and suggesting summarising) and is still stored. CLI stdout stays
+  exactly `appended #<id>` and the MCP reply stays exactly `stored
+  #<id>`; the MCP warning goes to the server's stderr.
 - **MCP recall returns one-line summaries by default:** each recall line carries the
   record id, type, score, salience and timestamp plus a one-line summary (first line,
   cut to 120 characters); pass `full: true` for whole records, or `get` by id for the

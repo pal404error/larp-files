@@ -34,8 +34,9 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   `salience` (0–1, default 0.5), `ttl_secs` (0 = never expires),
   `supersedes` (id this correction replaces — only corrections
   supersede), `tags` (project/namespace tags), `meta` (extensible
-  key/value metadata). A near-duplicate of a live record is not stored
-  twice; the existing id is returned instead. A near-duplicate scoring
+  key/value metadata), `tldr` (one-line summary stored verbatim and
+  shown by recall instead of the auto-computed TL;DR/lead). A
+  near-duplicate of a live record is not stored twice; the existing id is returned instead. A near-duplicate scoring
   0.95–1.0 (word-set Jaccard, any type — a fact and an episode saying
   the same thing are duplicates) is merged instead: a correction record
   supersedes the old one, its text is the sentence union of the old and
@@ -48,7 +49,12 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   answer — the question is already in the conversation, so only the
   answer is stored). Episodes expire after 30 days unless
   `ttl_secs` is given; facts, preferences and corrections live forever
-  by default. Returns the id only (`stored #<id>`), never the text.
+  by default. A non-episode record over 500 characters gets a TL;DR
+  (its first sentence, cut to 120 characters); an episode over 500
+  characters gets a 2-sentence lead instead — recall shows the lead /
+  TL;DR and `get` returns the full text. An episode over 2000
+  characters earns a warning on the server's stderr (the record is
+  still stored). Returns the id only (`stored #<id>`), never the text.
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
   (default: adapts to the query — ≤3 words 500, 4–10 words 1000, >10
   words 2000), `budget` (`small` 500 / `medium` 2000 / `large` 5000;
@@ -62,9 +68,8 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   returned and its token cost without logging the spend; default
   false), `value_density` (rank by score per token instead of raw
   score; default false), `score_floor` (stop filling before the first
-  memory below this raw score, even with budget left; default none),
-  `prune` (drop a picked tail memory whose query terms are all covered
-  by higher picked memories; default false), `exclude_types` (never return memories of these types, e.g. `["episode"]` for a fact lookup; default none), `exclude_tags` (never return memories carrying any of these tags; default none), `recency_boost` (rank recent memories higher: each non-episode memory's score is multiplied by `1.0 + 0.5 * exp(-age_days / 30)`; default false — episodes are skipped, their recency already lives in the episode decay), `mmr` (re-order picked memories by maximal marginal relevance, so near-duplicates stop sitting next to each other; default false) with `mmr_lambda` (0–1, default 0.65: 1.0 is pure relevance, 0.0 is pure diversity), `chunk` (return only the best at-most-256-token chunk of a long memory, marked `[chunk i/n]`, instead of the whole memory; default false — `get` still returns the whole memory), `pin_top` (boost the 5 most-returned memories from the token ledger by 1.25x and stop the fill early once they cover every query term; default false, no-op with an empty ledger), `two_pass` (with `semantic: true`, run cheap BM25 first and load the embedding model only when BM25 finds nothing; default false). A cap is rank- and
+  memory below this raw score, even with budget left; default none),  `prune` (drop a picked tail memory whose query terms are all covered
+  by higher picked memories; default false), `exclude_types` (never return memories of these types, e.g. `["episode"]` for a fact lookup; default none), `exclude_tags` (never return memories carrying any of these tags; default none), `recency_boost` (rank recent memories higher: each non-episode memory's score is multiplied by `1.0 + 0.5 * exp(-age_days / 30)`; default false — episodes are skipped, their recency already lives in the episode decay), `mmr` (re-order picked memories by maximal marginal relevance, so near-duplicates stop sitting next to each other; default false) with `mmr_lambda` (0–1, default 0.65: 1.0 is pure relevance, 0.0 is pure diversity), `chunk` (return only the best at-most-256-token chunk of a long memory, marked `[chunk i/n]`, instead of the whole memory; default false — `get` still returns the whole memory), `pin_top` (boost the 5 most-returned memories from the token ledger by 1.25x and stop the fill early once they cover every query term; default false, no-op with an empty ledger), `two_pass` (with `semantic: true`, run cheap BM25 first and load the embedding model only when BM25 finds nothing; default false), `qa_cache` (opt-in question-answering cache: when the exact same query was recalled before and the file has not changed since, return the records that recall returned — their current summaries, marked `(from earlier recall)` — instead of re-ranking; default false, falls through to normal ranking when there is no usable cached answer). A cap is rank- and
   type-scaled: the top memory gets the full cap, the second half, the
   third a third, and facts/preferences/corrections get half the room
   episodes get. Ranking is BM25 whole-word match x salience x episode-only recency
@@ -116,7 +121,15 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
 ```bash
 larp init --client claude   # create the file and write the MCP config
 larp append --type fact --salience 0.9 "the user prefers rust"
+larp append --type fact --tldr "custom one-liner" "long fact text…"   # explicit TL;DR, shown by recall instead of the auto one
 larp recall --max-tokens 2000 rust
+larp recall --full rust   # whole records; default is one-line summaries (TL;DR / episode lead / first line)
+larp recall --qa-cache rust   # opt-in: reuse the earlier recall of this exact query while the file is unchanged, marked `(from earlier recall)`
+larp summarise-session --tag sprint   # roll a session's episodes into one summary record (also `--since <unix-ts>`)
+larp summarise-aged   # replace old (90d+) low-salience episodes with their first 1–2 sentences
+larp extract-preferences   # mine preference sentences out of episodes into short preference records (also `--tag <t>`)
+larp sleep   # nightly maintenance: aged summarisation + dedup-apply merge; safe to run repeatedly (second run is a no-op)
+larp import-md --sentence-facts NOTES.md   # long blocks (>500 chars) become one fact per sentence
 larp recall --budget small rust   # preset: small 500, medium 2000, large 5000
 larp recall --dry-run --max-tokens 2000 rust   # same output, labelled, not logged
 larp recall --max-record-chars 120 --truncate head-tail rust   # keep opening + ending
