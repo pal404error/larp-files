@@ -39,11 +39,15 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
   (default 2000), `tag` (restrict to one project/namespace), `types`
   (e.g. `["preference", "correction"]`), `max_record_chars` (cut long
-  memories; read the rest with `get`), `semantic`
-  (optional boolean, default false). With `semantic: true`, recall fuses
-  BM25 with the local vector index, so it finds paraphrases with no
-  shared words ("unpaid bill" for an unpaid-invoice record). Use it when
-  plain recall comes back empty or the query is a paraphrase; use plain
+  memories; read the rest with `get`), `full` (return whole records
+  instead of one-line summaries; default false), `semantic`
+  (optional boolean, default false). By default each line is a one-line
+  summary with the record id — call `get` with the ids you actually need
+  instead of paying for whole records up front. A repeated identical
+  recall in the same session returns the cached text, marked `(cached)`.
+  With `semantic: true`, recall fuses BM25 with the local vector index, so
+  it finds paraphrases with no shared words ("unpaid bill" for an
+  unpaid-invoice record). Use it when plain recall comes back empty or the
   recall for exact keywords (cheaper, no model). The index is built by
   `larp index` (or auto-built on first semantic recall); rebuild it
   after a bulk import. Returns the best memories that fit the budget,

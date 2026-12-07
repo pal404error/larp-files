@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 
 ## [Unreleased]
 
+### Added
+- **MCP recall returns one-line summaries by default:** each recall line carries the
+  record id, type, score, salience and timestamp plus a one-line summary (first line,
+  cut to 120 characters); pass `full: true` for whole records, or `get` by id for the
+  full text of one. The token tally counts the tokens actually returned, so summaries
+  never overstate the spend.
+- **Recall cache in the MCP server:** the same recall twice in one server process
+  returns the cached text (marked `(cached)`); `remember` and `forget` invalidate it,
+  and the cache key includes the file's stat, so another writer's change is a miss,
+  not a stale hit. Bounded at 64 entries.
+
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
 

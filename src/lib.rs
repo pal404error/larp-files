@@ -316,6 +316,23 @@ pub fn display_text(r: &Record, max_chars: Option<usize>) -> String {
     }
 }
 
+/// One-line summary of a record's text, for recall that returns summaries
+/// by default: the first line, trimmed, cut to 120 characters, escaped like
+/// display text. A "…" marks a summary that left text out (a longer first
+/// line, or more lines after the first); read the whole record with `get`.
+pub fn summary_line(text: &str) -> String {
+    const MAX_SUMMARY_CHARS: usize = 120;
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let more = lines.next().is_some() || first.chars().count() > MAX_SUMMARY_CHARS;
+    let head: String = first.chars().take(MAX_SUMMARY_CHARS).collect();
+    let mut out = escape_display(head.trim_end());
+    if more {
+        out.push('…');
+    }
+    out
+}
+
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2073,6 +2090,20 @@ pub fn import_jsonl(path: &Path, input: &str) -> Result<Vec<u64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_line_first_line_truncated_and_escaped() {
+        assert_eq!(summary_line("short text"), "short text");
+        // Multi-line text: only the first line, marked as cut short.
+        assert_eq!(summary_line("first line\nsecond line"), "first line…");
+        let long = "x".repeat(200);
+        let s = summary_line(&long);
+        assert_eq!(s.chars().count(), 121); // 120 chars + …
+        assert!(s.ends_with('…'));
+        // Control characters are escaped, never raw newlines in the line.
+        assert_eq!(summary_line("a\tb"), "a\\tb");
+        assert_eq!(summary_line(""), "");
+    }
 
     #[test]
     fn crc_known_vector() {

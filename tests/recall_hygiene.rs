@@ -245,7 +245,7 @@ fn mcp_forget_get_types_and_cap() {
             r#"{"name":"forget","arguments":{"id":3}}"#,
             r#"{"name":"recall","arguments":{}}"#,
             r#"{"name":"recall","arguments":{"types":["preference"]}}"#,
-            r#"{"name":"recall","arguments":{"max_record_chars":50}}"#,
+            r#"{"name":"recall","arguments":{"max_record_chars":50,"full":true}}"#,
             r#"{"name":"get","arguments":{"ids":[2,3,9]}}"#,
             r#"{"name":"list","arguments":{}}"#,
             r#"{"name":"recall","arguments":{"types":"fact"}}"#,
@@ -344,5 +344,103 @@ fn total_decompressed_size_is_capped() {
     assert!(std::fs::metadata(&f).unwrap().len() < 1024 * 1024);
     let err = read_file(&f).err().expect("read must refuse");
     assert!(err.contains("decompresses to more than"), "{err}");
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn mcp_recall_summaries_by_default_and_full() {
+    // #55: MCP recall returns one-line summaries by default; full=true
+    // returns whole records (with the cap marker when max_record_chars
+    // is set). `get` still returns the whole record either way.
+    let f = tmpfile("summaries");
+    let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima \
+        mike november oscar papa quebec romeo sierra tango uniform victor whisky xray yankee \
+        zulu TAILMARKER-ONE\\nSECOND-LINE-MARKER";
+    let out = mcp(
+        &f,
+        &[
+            &format!(r#"{{"name":"remember","arguments":{{"text":"{long}","type":"fact"}}}}"#),
+            r#"{"name":"remember","arguments":{"text":"prefers tea over coffee","type":"preference"}}"#,
+            r#"{"name":"recall","arguments":{}}"#,
+            r#"{"name":"recall","arguments":{"full":true}}"#,
+            r#"{"name":"recall","arguments":{"full":true,"max_record_chars":50}}"#,
+            r#"{"name":"recall","arguments":{"full":"yes"}}"#,
+            r#"{"name":"get","arguments":{"ids":[1]}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 7, "{out:?}");
+    // Default recall: first line only, cut at 120 chars; the tail marker
+    // (past char 120) and the second line never reach the output.
+    assert!(out[2].contains("alpha bravo"), "{}", out[2]);
+    assert!(!out[2].contains("TAILMARKER-ONE"), "{}", out[2]);
+    assert!(!out[2].contains("SECOND-LINE-MARKER"), "{}", out[2]);
+    // A short record's summary is its whole text.
+    assert!(out[2].contains("prefers tea over coffee"), "{}", out[2]);
+    assert!(out[2].contains("tokens used:"), "{}", out[2]);
+    // full=true: the whole record, both markers.
+    assert!(out[3].contains("TAILMARKER-ONE"), "{}", out[3]);
+    assert!(out[3].contains("SECOND-LINE-MARKER"), "{}", out[3]);
+    // full=true with a cap: the cap marker, as before.
+    assert!(out[4].contains("[+"), "{}", out[4]);
+    assert!(out[4].contains("full text: larp get 1"), "{}", out[4]);
+    // A non-boolean `full` is an error, not a silent default.
+    assert!(out[5].contains("invalid full"), "{}", out[5]);
+    // get returns the whole record regardless.
+    assert!(out[6].contains("TAILMARKER-ONE"), "{}", out[6]);
+    assert!(out[6].contains("SECOND-LINE-MARKER"), "{}", out[6]);
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn mcp_recall_cache() {
+    // #61: the same recall twice in one server process returns the cached
+    // text (marked); remember and forget invalidate it.
+    let f = tmpfile("reccache");
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"remember","arguments":{"text":"rust is the systems language","type":"fact"}}"#,
+            r#"{"name":"remember","arguments":{"text":"prefers tea over coffee","type":"preference"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+            r#"{"name":"recall","arguments":{"query":"tea"}}"#,
+            r#"{"name":"remember","arguments":{"text":"rust macros are powerful","type":"fact"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+            r#"{"name":"forget","arguments":{"id":3}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 10, "{out:?}");
+    // First recall: fresh. Second, identical: cached.
+    assert!(
+        out[2].contains("rust is the systems language"),
+        "{}",
+        out[2]
+    );
+    assert!(!out[2].contains("(cached)"), "{}", out[2]);
+    assert!(out[3].contains("(cached)"), "{}", out[3]);
+    assert!(
+        out[3].contains("rust is the systems language"),
+        "{}",
+        out[3]
+    );
+    // A different query is a different key: fresh.
+    assert!(!out[4].contains("(cached)"), "{}", out[4]);
+    assert!(out[4].contains("prefers tea over coffee"), "{}", out[4]);
+    // Remember invalidates: fresh again, and the new record is there.
+    assert!(!out[6].contains("(cached)"), "{}", out[6]);
+    assert!(out[6].contains("rust macros are powerful"), "{}", out[6]);
+    // …and the next identical recall is cached again.
+    assert!(out[7].contains("(cached)"), "{}", out[7]);
+    // Forget invalidates too: fresh, and the forgotten record is gone.
+    assert!(out[8].contains("superseded #3"), "{}", out[8]);
+    assert!(!out[9].contains("(cached)"), "{}", out[9]);
+    assert!(!out[9].contains("rust macros are powerful"), "{}", out[9]);
+    assert!(
+        out[9].contains("rust is the systems language"),
+        "{}",
+        out[9]
+    );
     let _ = std::fs::remove_file(&f);
 }
