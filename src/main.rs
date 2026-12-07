@@ -7,11 +7,11 @@ mod mcp;
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
 use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
 use larp_memory::{
-    append_record, compact, create_file, display_tags, dump_markdown, escape_display, export_jsonl,
-    find_duplicate, import_jsonl, live_records, now_unix, parse_markdown, read_file, recall,
-    recall_tagged, repair_file, search, search_tagged, stats_text, verify_file, Record, RecordType,
+    append_record, compact, create_file, display_tags, display_text, dump_markdown, export_jsonl,
+    find_duplicate, forget_marker, hybrid_search_filtered, import_jsonl, live_records, now_unix,
+    parse_markdown, read_file, recall_with, repair_file, search_filtered, stats_text, verify_file,
+    Filter, RecallOptions, Record, RecordType,
 };
-use larp_memory::{hybrid_recall, hybrid_recall_tagged, hybrid_search, hybrid_search_tagged};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,8 +22,10 @@ fn usage() -> &'static str {
      \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... <text>\n\
      \x20 list\n\
      \x20 dump\n\
-     \x20 search [--semantic] [--tag <t>] <query>\n\
-     \x20 recall [--semantic] [--max-tokens <n>] [--tag <t>] [query]\n\
+     \x20 get <id>...\n\
+     \x20 forget <id>\n\
+     \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
+     \x20 recall [--semantic] [--max-tokens <n>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [query]\n\
      \x20 compact\n\
      \x20 stats\n\
      \x20 import <path.jsonl>|-\n\
@@ -62,6 +64,11 @@ fn flag_values(args: &[String], name: &str) -> Vec<String> {
 /// Render one record the way list/search/recall print it: id, score (when
 /// ranked), salience, timestamp, type, text, and tags when present.
 fn record_line(r: &Record, score: Option<f64>) -> String {
+    record_line_capped(r, score, None)
+}
+
+/// [`record_line`] with the text capped at `max_chars` characters.
+fn record_line_capped(r: &Record, score: Option<f64>, max_chars: Option<usize>) -> String {
     let score_part = match score {
         Some(s) => format!(" score={s:.3}"),
         None => String::new(),
@@ -74,9 +81,39 @@ fn record_line(r: &Record, score: Option<f64>) -> String {
         score_part,
         r.salience,
         r.timestamp,
-        escape_display(&r.text),
+        display_text(r, max_chars),
         display_tags(&r.tags)
     )
+}
+
+/// Every `--type` value, parsed. An unknown type is an error.
+fn parse_types(args: &[String]) -> Result<Vec<RecordType>, String> {
+    flag_values(args, "--type")
+        .iter()
+        .map(|t| {
+            RecordType::parse(t).ok_or_else(|| {
+                format!("unknown --type '{t}' (expected fact, preference, episode or correction)")
+            })
+        })
+        .collect()
+}
+
+/// The query words of a search/recall command line: everything that is
+/// not a flag (`with_value` flags also drop the word after them).
+fn query_words(rest: &[String], with_value: &[&str], bare: &[&str]) -> String {
+    let mut qparts: Vec<String> = Vec::new();
+    let mut j = 0;
+    while j < rest.len() {
+        if with_value.contains(&rest[j].as_str()) {
+            j += 2;
+        } else if bare.contains(&rest[j].as_str()) {
+            j += 1;
+        } else {
+            qparts.push(rest[j].clone());
+            j += 1;
+        }
+    }
+    qparts.join(" ")
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -256,58 +293,80 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        "search" => {
-            let tag = flag_value(rest, "--tag");
-            let semantic = has_flag(rest, "--semantic");
-            let mut qparts: Vec<String> = Vec::new();
-            let mut j = 0;
-            while j < rest.len() {
-                if rest[j] == "--tag" {
-                    j += 2;
-                } else if rest[j] == "--semantic" {
-                    j += 1;
-                } else {
-                    qparts.push(rest[j].clone());
-                    j += 1;
+        "get" => {
+            if rest.is_empty() {
+                return Err("get needs one or more record ids".to_string());
+            }
+            let ids: Vec<u64> = rest
+                .iter()
+                .map(|s| {
+                    s.trim_start_matches('#')
+                        .parse()
+                        .map_err(|_| format!("invalid id: '{s}'"))
+                })
+                .collect::<Result<_, _>>()?;
+            let data = read_file(file)?;
+            let live: std::collections::HashSet<u64> = live_records(&data.records, now_unix())
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            for id in ids {
+                match data.records.iter().find(|r| r.id == id) {
+                    Some(r) => {
+                        let state = if live.contains(&r.id) {
+                            ""
+                        } else {
+                            " (superseded or expired)"
+                        };
+                        println!("{}{state}", record_line(r, None));
+                    }
+                    None => return Err(format!("no such record #{id}")),
                 }
             }
-            let query = qparts.join(" ");
+            Ok(())
+        }
+        "forget" => {
+            let Some(arg) = rest.first() else {
+                return Err("forget needs a record id".to_string());
+            };
+            let id: u64 = arg
+                .trim_start_matches('#')
+                .parse()
+                .map_err(|_| format!("invalid id: '{arg}'"))?;
+            let data = read_file(file)?;
+            if !data.records.iter().any(|r| r.id == id) {
+                return Err(format!("no such record #{id}"));
+            }
+            append_record(file, forget_marker(id))?;
+            println!("superseded #{id}");
+            Ok(())
+        }
+        "search" => {
+            let filter = Filter {
+                tag: flag_value(rest, "--tag"),
+                types: parse_types(rest)?,
+            };
+            let semantic = has_flag(rest, "--semantic");
+            let query = query_words(rest, &["--tag", "--type"], &["--semantic"]);
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
             let records = data.records;
-            let hits = if semantic {
-                match load_semantic(file, records.len(), &query) {
-                    Some((qv, sc)) => match tag.as_deref() {
-                        Some(t) => hybrid_search_tagged(
-                            &records,
-                            &query,
-                            Some(qv.as_slice()),
-                            Some(&sc),
-                            t,
-                            now_unix(),
-                        ),
-                        None => hybrid_search(
-                            &records,
-                            &query,
-                            Some(qv.as_slice()),
-                            Some(&sc),
-                            None,
-                            now_unix(),
-                        ),
-                    },
-                    // No embedder (offline, download failed): BM25.
-                    None => match tag.as_deref() {
-                        Some(t) => search_tagged(&records, &query, t, now_unix()),
-                        None => search(&records, &query, now_unix()),
-                    },
-                }
-            } else {
-                match tag.as_deref() {
-                    Some(t) => search_tagged(&records, &query, t, now_unix()),
-                    None => search(&records, &query, now_unix()),
-                }
+            let hits = match semantic
+                .then(|| load_semantic(file, records.len(), &query))
+                .flatten()
+            {
+                Some((qv, sc)) => hybrid_search_filtered(
+                    &records,
+                    &query,
+                    Some(qv.as_slice()),
+                    Some(&sc),
+                    &filter,
+                    now_unix(),
+                ),
+                // Not semantic, or no embedder (offline, download failed): BM25.
+                None => search_filtered(&records, &query, &filter, now_unix()),
             };
             for s in hits {
                 println!("{}", record_line(s.record, Some(s.score)));
@@ -316,62 +375,44 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
         }
         "recall" => {
             let max_tokens: usize = parse_flag(rest, "--max-tokens", 2000)?;
-            let tag = flag_value(rest, "--tag");
+            // 0 (the default) means no cap.
+            let cap: usize = parse_flag(rest, "--max-record-chars", 0)?;
+            let max_record_chars = (cap > 0).then_some(cap);
+            let opts = RecallOptions {
+                filter: Filter {
+                    tag: flag_value(rest, "--tag"),
+                    types: parse_types(rest)?,
+                },
+                max_record_chars,
+            };
             let semantic = has_flag(rest, "--semantic");
-            // Drop the flags and their values; the rest is the query.
-            let mut qparts: Vec<String> = Vec::new();
-            let mut j = 0;
-            while j < rest.len() {
-                if rest[j] == "--max-tokens" || rest[j] == "--tag" {
-                    j += 2;
-                } else if rest[j] == "--semantic" {
-                    j += 1;
-                } else {
-                    qparts.push(rest[j].clone());
-                    j += 1;
-                }
-            }
-            let query = qparts.join(" ");
+            let query = query_words(
+                rest,
+                &["--max-tokens", "--tag", "--type", "--max-record-chars"],
+                &["--semantic"],
+            );
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
             let records = data.records;
-            let (picked, used) = if semantic {
-                match load_semantic(file, records.len(), &query) {
-                    Some((qv, sc)) => match tag.as_deref() {
-                        Some(t) => hybrid_recall_tagged(
-                            &records,
-                            &query,
-                            max_tokens,
-                            Some(qv.as_slice()),
-                            Some(&sc),
-                            t,
-                            now_unix(),
-                        ),
-                        None => hybrid_recall(
-                            &records,
-                            &query,
-                            max_tokens,
-                            Some(qv.as_slice()),
-                            Some(&sc),
-                            now_unix(),
-                        ),
-                    },
-                    // No embedder (offline, download failed): BM25.
-                    None => match tag.as_deref() {
-                        Some(t) => recall_tagged(&records, &query, max_tokens, t, now_unix()),
-                        None => recall(&records, &query, max_tokens, now_unix()),
-                    },
-                }
-            } else {
-                match tag.as_deref() {
-                    Some(t) => recall_tagged(&records, &query, max_tokens, t, now_unix()),
-                    None => recall(&records, &query, max_tokens, now_unix()),
-                }
-            };
+            let sem = semantic
+                .then(|| load_semantic(file, records.len(), &query))
+                .flatten();
+            let (picked, used) = recall_with(
+                &records,
+                &query,
+                max_tokens,
+                &opts,
+                sem.as_ref().map(|(qv, _)| qv.as_slice()),
+                sem.as_ref().map(|(_, sc)| sc),
+                now_unix(),
+            );
             for s in &picked {
-                println!("{}", record_line(s.record, Some(s.score)));
+                println!(
+                    "{}",
+                    record_line_capped(s.record, Some(s.score), opts.max_record_chars)
+                );
             }
             println!("tokens used: {used} / {max_tokens}");
             Ok(())

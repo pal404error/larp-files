@@ -248,6 +248,72 @@ impl Record {
     pub fn est_tokens(&self) -> usize {
         self.text.chars().count().div_ceil(4) + 1
     }
+
+    /// Token estimate when the text is shown capped at `max_chars`
+    /// characters (see [`display_text`]). `None` means uncapped.
+    pub fn est_tokens_capped(&self, max_chars: Option<usize>) -> usize {
+        let n = self.text.chars().count();
+        match max_chars {
+            Some(cap) if n > cap => cap.div_ceil(4) + 1 + TRUNCATION_MARKER_TOKENS,
+            _ => n.div_ceil(4) + 1,
+        }
+    }
+
+    /// True for the correction record a `forget` writes. It is kept for
+    /// liveness (it is what supersedes the forgotten record, and forgetting
+    /// it revives the target), but it carries no knowledge of its own, so
+    /// search, recall, list and the live counts hide it.
+    ///
+    /// Recognised by `larp.kind=forget` metadata, or by the fixed text
+    /// earlier versions wrote ("forgotten via mcp").
+    pub fn is_forget_marker(&self) -> bool {
+        self.rtype == RecordType::Correction
+            && self.supersedes != 0
+            && (self
+                .meta
+                .iter()
+                .any(|(k, v)| k == META_KIND && v == KIND_FORGET)
+                || self.text == LEGACY_FORGET_TEXT)
+    }
+}
+
+/// Metadata key larp itself uses to label special records.
+pub const META_KIND: &str = "larp.kind";
+/// `larp.kind` value of a forget marker.
+pub const KIND_FORGET: &str = "forget";
+/// Text that forget markers carried before they were labelled in metadata.
+pub const LEGACY_FORGET_TEXT: &str = "forgotten via mcp";
+/// Tokens budgeted for the "… [+N chars …]" marker on a capped record.
+const TRUNCATION_MARKER_TOKENS: usize = 8;
+
+/// The correction a `forget` appends: supersedes `id`, labelled as a forget
+/// marker, salience 0 so that even older larp versions (which do not hide
+/// markers) rank it last instead of first.
+pub fn forget_marker(id: u64) -> Record {
+    let mut r = Record::new(RecordType::Correction, 0.0, 0, format!("forgot #{id}"));
+    r.supersedes = id;
+    r.meta
+        .push((META_KIND.to_string(), KIND_FORGET.to_string()));
+    r
+}
+
+/// Record text for display, escaped (see [`escape_display`]) and, when
+/// `max_chars` is set and the text is longer, cut at a character boundary
+/// with a marker that says how much was left out and how to read it all.
+pub fn display_text(r: &Record, max_chars: Option<usize>) -> String {
+    let n = r.text.chars().count();
+    match max_chars {
+        Some(cap) if n > cap => {
+            let head: String = r.text.chars().take(cap).collect();
+            format!(
+                "{}… [+{} chars; full text: larp get {}]",
+                escape_display(head.trim_end()),
+                n - cap,
+                r.id
+            )
+        }
+        _ => escape_display(&r.text),
+    }
 }
 
 pub fn now_unix() -> i64 {
@@ -408,6 +474,19 @@ fn encode_frame_v3(r: &Record) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Total bytes all compressed records of one file may decompress to
+/// (LARP-05). The per-record cap alone allowed a ~1 MB hostile file to
+/// decode to tens of GB. Exceeding it is an error, not a torn tail: treating
+/// it as torn would make the next append truncate valid data.
+pub const MAX_TOTAL_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+
+fn decoded_budget_error() -> String {
+    format!(
+        "file decompresses to more than {} MiB in total; refusing to load it",
+        MAX_TOTAL_DECODED_BYTES / (1024 * 1024)
+    )
+}
+
 fn decompress_capped(data: &[u8]) -> Option<Vec<u8>> {
     let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(data)).ok()?;
     let mut out = Vec::new();
@@ -468,6 +547,7 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
     let mut torn = false;
     let mut off = 8usize;
     let mut good_len = 8usize;
+    let mut decoded_total: u64 = 0;
     if version == 3 {
         while off < bytes.len() {
             let mut p = off;
@@ -519,7 +599,13 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
             }
             let payload = if flags & FLAG_COMPRESSED != 0 {
                 match decompress_capped(stored) {
-                    Some(p) => p,
+                    Some(p) => {
+                        decoded_total = decoded_total.saturating_add(p.len() as u64);
+                        if decoded_total > MAX_TOTAL_DECODED_BYTES {
+                            return Err(decoded_budget_error());
+                        }
+                        p
+                    }
                     None => {
                         torn = true;
                         break;
@@ -559,7 +645,13 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
                 stored.to_vec()
             } else {
                 match decompress_capped(stored) {
-                    Some(p) => p,
+                    Some(p) => {
+                        decoded_total = decoded_total.saturating_add(p.len() as u64);
+                        if decoded_total > MAX_TOTAL_DECODED_BYTES {
+                            return Err(decoded_budget_error());
+                        }
+                        p
+                    }
                     None => {
                         torn = true;
                         break;
@@ -811,7 +903,11 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
         let (max_id, good_len, torn) = scan_v3_headers(&raw);
         if torn {
             // Cut back to the last good frame before appending, so the
-            // new record is readable and its id does not collide.
+            // new record is readable and its id does not collide. The cut
+            // bytes are saved to `<file>.torn-<ts>` first (LARP-10): the
+            // bad frame may sit in the middle of the file, with valid
+            // records after it that a repair tool could still recover.
+            save_removed_tail(path, &raw[good_len..])?;
             let f = OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -831,8 +927,12 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
         f.sync_data().map_err(|e| e.to_string())?;
         return Ok(next_id);
     }
-    // v1/v2: full read, then rewrite everything as v3 (torn tail dropped).
+    // v1/v2: full read, then rewrite everything as v3 (torn tail dropped,
+    // after saving it next to the file).
     let data = read_file(path)?;
+    if data.torn && data.good_len < raw.len() {
+        save_removed_tail(path, &raw[data.good_len..])?;
+    }
     let next_id = next_record_id(data.records.iter().map(|r| r.id).max().unwrap_or(0))?;
     record.id = next_id;
     let mut all = data.records;
@@ -912,6 +1012,53 @@ pub fn live_records(records: &[Record], now: i64) -> Vec<&Record> {
     records.iter().filter(|r| live.contains(&r.id)).collect()
 }
 
+/// Live records minus forget markers: the memories a reader should see.
+/// Search, recall, list and stats use this; liveness itself still counts
+/// the markers (see [`live_records`]).
+pub fn visible_records(records: &[Record], now: i64) -> Vec<&Record> {
+    live_records(records, now)
+        .into_iter()
+        .filter(|r| !r.is_forget_marker())
+        .collect()
+}
+
+/// Which records a search or recall may return. The default matches
+/// everything visible.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Only records carrying this tag.
+    pub tag: Option<String>,
+    /// Only records of these types; empty means every type.
+    pub types: Vec<RecordType>,
+}
+
+impl Filter {
+    pub fn tag(tag: Option<&str>) -> Filter {
+        Filter {
+            tag: tag.map(|t| t.to_string()),
+            types: Vec::new(),
+        }
+    }
+
+    pub fn matches(&self, r: &Record) -> bool {
+        self.tag
+            .as_deref()
+            .map(|t| r.tags.iter().any(|x| x == t))
+            .unwrap_or(true)
+            && (self.types.is_empty() || self.types.contains(&r.rtype))
+    }
+}
+
+/// Options for [`recall_with`].
+#[derive(Debug, Clone, Default)]
+pub struct RecallOptions {
+    pub filter: Filter,
+    /// Show at most this many characters of each record (the rest is
+    /// replaced by a marker, see [`display_text`]) and budget tokens for
+    /// the capped length, so one long record cannot use the whole budget.
+    pub max_record_chars: Option<usize>,
+}
+
 // ---------- Ranking: whole-word BM25 + salience + type-based decay ----------
 
 /// Split text into lowercase alphanumeric words. Matching is whole-word:
@@ -986,7 +1133,7 @@ pub struct Scored<'a> {
 fn search_impl<'a>(
     records: &'a [Record],
     query: &str,
-    tag: Option<&str>,
+    filter: &Filter,
     now: i64,
 ) -> Vec<Scored<'a>> {
     let terms = tokenize(query);
@@ -996,9 +1143,9 @@ fn search_impl<'a>(
             unique_terms.push(t);
         }
     }
-    let live: Vec<&Record> = live_records(records, now)
+    let live: Vec<&Record> = visible_records(records, now)
         .into_iter()
-        .filter(|r| tag.map(|t| r.tags.iter().any(|x| x == t)).unwrap_or(true))
+        .filter(|r| filter.matches(r))
         .collect();
     let empty = unique_terms.is_empty();
     if empty {
@@ -1081,7 +1228,17 @@ fn search_impl<'a>(
 /// Search live records, best first. Empty query returns everything ranked
 /// by salience (episodes decayed).
 pub fn search<'a>(records: &'a [Record], query: &str, now: i64) -> Vec<Scored<'a>> {
-    search_impl(records, query, None, now)
+    search_impl(records, query, &Filter::default(), now)
+}
+
+/// Search visible records matching `filter` (tag and/or types), best first.
+pub fn search_filtered<'a>(
+    records: &'a [Record],
+    query: &str,
+    filter: &Filter,
+    now: i64,
+) -> Vec<Scored<'a>> {
+    search_impl(records, query, filter, now)
 }
 
 /// Search live records carrying a given tag, best first.
@@ -1091,7 +1248,26 @@ pub fn search_tagged<'a>(
     tag: &str,
     now: i64,
 ) -> Vec<Scored<'a>> {
-    search_impl(records, query, Some(tag), now)
+    search_impl(records, query, &Filter::tag(Some(tag)), now)
+}
+
+/// Greedy budget fill: take ranked records best first while they fit.
+/// Records larger than the remaining budget are skipped.
+fn fill_budget(
+    ranked: Vec<Scored<'_>>,
+    max_tokens: usize,
+    max_record_chars: Option<usize>,
+) -> (Vec<Scored<'_>>, usize) {
+    let mut picked = Vec::new();
+    let mut used = 0usize;
+    for s in ranked {
+        let t = s.record.est_tokens_capped(max_record_chars);
+        if used + t <= max_tokens {
+            used += t;
+            picked.push(s);
+        }
+    }
+    (picked, used)
 }
 
 fn recall_impl<'a>(
@@ -1101,17 +1277,34 @@ fn recall_impl<'a>(
     tag: Option<&str>,
     now: i64,
 ) -> (Vec<Scored<'a>>, usize) {
-    let ranked = search_impl(records, query, tag, now);
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    for s in ranked {
-        let t = s.record.est_tokens();
-        if used + t <= max_tokens {
-            used += t;
-            picked.push(s);
+    fill_budget(
+        search_impl(records, query, &Filter::tag(tag), now),
+        max_tokens,
+        None,
+    )
+}
+
+/// Recall with options: filter by tag and/or types, cap each record's
+/// shown length, and rank hybrid (BM25 + vectors) when a query vector and
+/// sidecar are given, BM25 otherwise. Render picked records with
+/// [`display_text`] and the same `max_record_chars`, so what is printed
+/// matches what was budgeted.
+pub fn recall_with<'a>(
+    records: &'a [Record],
+    query: &str,
+    max_tokens: usize,
+    opts: &RecallOptions,
+    query_vec: Option<&[f32]>,
+    sidecar: Option<&sidecar::Sidecar>,
+    now: i64,
+) -> (Vec<Scored<'a>>, usize) {
+    let ranked = match (query_vec, sidecar) {
+        (Some(_), Some(_)) => {
+            hybrid_search_filtered(records, query, query_vec, sidecar, &opts.filter, now)
         }
-    }
-    (picked, used)
+        _ => search_impl(records, query, &opts.filter, now),
+    };
+    fill_budget(ranked, max_tokens, opts.max_record_chars)
 }
 
 /// Recall records fitting a token budget, best first. Records larger than
@@ -1177,12 +1370,12 @@ fn vector_leg(
     records: &[Record],
     query_vec: &[f32],
     sidecar: &sidecar::Sidecar,
-    tag: Option<&str>,
+    filter: &Filter,
     now: i64,
 ) -> Vec<u64> {
     let mut scored: Vec<(u64, f32)> = Vec::new();
-    for r in live_records(records, now) {
-        if tag.map(|t| r.tags.iter().any(|x| x == t)).unwrap_or(true) {
+    for r in visible_records(records, now) {
+        if filter.matches(r) {
             let chunks = sidecar.vectors_for(r.id);
             let mut best = 0.0f32;
             for chunk in chunks {
@@ -1213,11 +1406,23 @@ pub fn hybrid_search<'a>(
     tag: Option<&str>,
     now: i64,
 ) -> Vec<Scored<'a>> {
-    let bm25 = search_impl(records, query, tag, now);
+    hybrid_search_filtered(records, query, query_vec, sidecar, &Filter::tag(tag), now)
+}
+
+/// Hybrid search over visible records matching `filter`.
+pub fn hybrid_search_filtered<'a>(
+    records: &'a [Record],
+    query: &str,
+    query_vec: Option<&[f32]>,
+    sidecar: Option<&sidecar::Sidecar>,
+    filter: &Filter,
+    now: i64,
+) -> Vec<Scored<'a>> {
+    let bm25 = search_impl(records, query, filter, now);
     let bm25_ids: Vec<u64> = bm25.iter().map(|s| s.record.id).collect();
     let vec_ids = match (query_vec, sidecar) {
         (Some(qv), Some(sc)) if !qv.is_empty() && !qv.iter().all(|&x| x == 0.0) => {
-            vector_leg(records, qv, sc, tag, now)
+            vector_leg(records, qv, sc, filter, now)
         }
         _ => Vec::new(),
     };
@@ -1225,9 +1430,9 @@ pub fn hybrid_search<'a>(
         &[(RRF_BM25_WEIGHT, bm25_ids), (RRF_VECTOR_WEIGHT, vec_ids)],
         RRF_K,
     );
-    let live: std::collections::HashMap<u64, &Record> = live_records(records, now)
+    let live: std::collections::HashMap<u64, &Record> = visible_records(records, now)
         .into_iter()
-        .filter(|r| tag.map(|t| r.tags.iter().any(|x| x == t)).unwrap_or(true))
+        .filter(|r| filter.matches(r))
         .map(|r| (r.id, r))
         .collect();
     let mut out: Vec<Scored> = Vec::new();
@@ -1269,10 +1474,11 @@ pub fn vector_search<'a>(
     if query_vec.is_empty() || query_vec.iter().all(|&x| x == 0.0) {
         return Vec::new();
     }
-    let ids = vector_leg(records, query_vec, sidecar, tag, now);
-    let live: std::collections::HashMap<u64, &Record> = live_records(records, now)
+    let filter = Filter::tag(tag);
+    let ids = vector_leg(records, query_vec, sidecar, &filter, now);
+    let live: std::collections::HashMap<u64, &Record> = visible_records(records, now)
         .into_iter()
-        .filter(|r| tag.map(|t| r.tags.iter().any(|x| x == t)).unwrap_or(true))
+        .filter(|r| filter.matches(r))
         .map(|r| (r.id, r))
         .collect();
     let mut out: Vec<Scored> = Vec::new();
@@ -1306,17 +1512,11 @@ fn hybrid_recall_impl<'a>(
     tag: Option<&str>,
     now: i64,
 ) -> (Vec<Scored<'a>>, usize) {
-    let ranked = hybrid_search(records, query, query_vec, sidecar, tag, now);
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    for s in ranked {
-        let t = s.record.est_tokens();
-        if used + t <= max_tokens {
-            used += t;
-            picked.push(s);
-        }
-    }
-    (picked, used)
+    fill_budget(
+        hybrid_search(records, query, query_vec, sidecar, tag, now),
+        max_tokens,
+        None,
+    )
 }
 
 /// Hybrid recall fitting a token budget, best first.
@@ -1362,7 +1562,7 @@ pub fn find_duplicate(records: &[Record], rtype: RecordType, text: &str, now: i6
         return None;
     }
     let norm_set: HashSet<&str> = norm.split(' ').collect();
-    for r in live_records(records, now) {
+    for r in visible_records(records, now) {
         if r.rtype != rtype {
             continue;
         }
@@ -1406,7 +1606,12 @@ pub fn compact(path: &Path) -> Result<usize, String> {
 /// that know the path). Shared by the CLI `stats` command and the MCP
 /// `stats` tool so they can never disagree.
 pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
-    let live = live_records(records, now);
+    let all_live = live_records(records, now);
+    let markers = all_live.iter().filter(|r| r.is_forget_marker()).count();
+    let live: Vec<&Record> = all_live
+        .into_iter()
+        .filter(|r| !r.is_forget_marker())
+        .collect();
     let total = records.len();
     let mut by_type = [0usize; 4];
     for r in &live {
@@ -1424,11 +1629,12 @@ pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
          total_records: {total}\n\
          live_records: {}\n\
          superseded_or_expired: {}\n\
+         forget_markers: {markers}\n\
          live_by_type: fact={} preference={} episode={} correction={}\n\
          live_tokens_est: {tokens}\n\
          live_range_ts: {range}",
         live.len(),
-        total - live.len(),
+        total - live.len() - markers,
         by_type[0],
         by_type[1],
         by_type[2],
@@ -1991,10 +2197,16 @@ mod tests {
         ]);
         // Query [1,0]: record 1 cosine 1, record 2 cosine 0 (dropped),
         // record 3 cosine -1 (dropped).
-        assert_eq!(vector_leg(&records, &[1.0, 0.0], &sc, None, 0), vec![1]);
+        assert_eq!(
+            vector_leg(&records, &[1.0, 0.0], &sc, &Filter::default(), 0),
+            vec![1]
+        );
         // A record with no vectors is skipped, not ranked.
         let sc2 = stub_sidecar(&[(1, vec![vec![1.0, 0.0]])]);
-        assert_eq!(vector_leg(&records, &[1.0, 0.0], &sc2, None, 0), vec![1]);
+        assert_eq!(
+            vector_leg(&records, &[1.0, 0.0], &sc2, &Filter::default(), 0),
+            vec![1]
+        );
     }
 
     #[test]
