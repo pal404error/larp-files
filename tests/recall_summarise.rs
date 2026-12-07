@@ -311,10 +311,14 @@ fn summarise_aged_replaces_only_old_low_salience_episodes() {
         0,
     );
     // Old low-salience FACT: not an episode, untouched.
+    // (0.3, not 0.2: a 100-day-old fact decays on the 365-day
+    // half-life (#72), so at 0.2 its effective salience ~0.165 would
+    // fall below the #54 floor and hide it from `visible_records`
+    // entirely — the "untouched" records here must stay visible.)
     let mut fact = rec(
         RecordType::Fact,
         "Old low fact about the pricing page. Old low fact continued.",
-        0.2,
+        0.3,
     );
     fact.timestamp = now_unix() - 100 * 86_400;
     append_record(&f, fact).unwrap();

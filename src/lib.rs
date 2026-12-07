@@ -344,6 +344,15 @@ pub const META_EXTRACTED_FROM: &str = "larp.extracted_from";
 /// Metadata key on a session-summary record (#42): the ids of the
 /// source episodes it replaces, comma-separated.
 pub const META_SESSION_SOURCES: &str = "larp.session_sources";
+/// Metadata key tagging a session-scoped episode (#76): the session
+/// id it belongs to. Only episodes carry it — facts, preferences and
+/// corrections are never session-scoped. `larp end-session <id>`
+/// forgets every live episode carrying this tag.
+pub const META_SESSION: &str = "larp.session";
+/// Metadata key on the correction a `larp promote` (#76) writes: the
+/// type the promoted record had before promotion (always `episode` —
+/// only episodes are session-scoped, so only they can be promoted).
+pub const META_PROMOTED_FROM: &str = "larp.promoted_from";
 /// `larp.kind` value of an aged-episode summary (#43) and of a
 /// session summary (#42, value `session-summary`): a correction (or,
 /// for a session summary, an episode) carrying distilled text that
@@ -369,12 +378,16 @@ pub const AGED_SUMMARY_DAYS: i64 = 90;
 /// 90-day halving decay is below this is replaced by its first 1–2
 /// sentences.
 pub const AGED_SALIENCE_THRESHOLD: f64 = 0.3;
-/// Salience floor (#54): a live record below this salience is hidden
-/// from every surface that shows memories — recall ranking, `list`
-/// and the stats live counts all read [`visible_records`], so the
-/// floor lives there. 0.2 keeps routine notes (usually stored at 0.5)
-/// visible while hiding the dregs. `get` by explicit id still returns
-/// a below-floor record: an explicit fetch is not a surface scan.
+/// Salience floor (#54): a live record whose EFFECTIVE salience
+/// (stored salience after the per-type age decay, #72) is below this
+/// is hidden from every surface that shows memories — recall ranking,
+/// `list` and the stats live counts all read [`visible_records`], so
+/// the floor lives there. 0.2 keeps routine notes (usually stored at
+/// 0.5) visible while hiding the dregs. `get` by explicit id still
+/// returns a below-floor record: an explicit fetch is not a surface
+/// scan. Note the decay interaction: a record stored at 0.5 leaves
+/// recall after ~119 days as an episode, ~482 days as a fact or
+/// preference — that staleness surfacing is the point of #72.
 pub const SALIENCE_FLOOR: f32 = 0.2;
 /// Duplicate score at or above which a remember auto-merges instead of
 /// reporting "already stored" (#21). Exact duplicates (score 1.0)
@@ -641,9 +654,10 @@ pub fn first_sentences(text: &str, n: usize) -> String {
 }
 
 /// A record's effective salience for the aged-summarisation rule
-/// (#43): its stored salience times the episode decay (halves every
-/// 90 days); non-episodes do not decay, so this is just the stored
-/// salience for them.
+/// (#43) and the visibility floor (#54/#72): its stored salience
+/// times the per-type age decay (episodes halve every 90 days, facts
+/// and preferences every 365 days, corrections never — see
+/// [`decay_half_life_days`]).
 pub fn effective_salience(r: &Record, now: i64) -> f64 {
     salience_for_score(r) * type_decay(r.rtype, r.timestamp, now)
 }
@@ -1859,15 +1873,17 @@ pub fn live_records(records: &[Record], now: i64) -> Vec<&Record> {
 /// liveness itself still counts the markers (see [`live_records`]).
 /// Merge pointers (#23/#24) are hidden the same way forget markers
 /// are: they carry no knowledge, only a pointer to the survivor.
-/// Records below the salience floor (#54, [`SALIENCE_FLOOR`]) are
-/// hidden too: a record stored under 0.2 is a dreg, not a memory
-/// worth spending recall budget on. `get` does NOT use this — an
-/// explicit id fetch still returns a below-floor record.
+/// Records whose EFFECTIVE salience (#72: stored salience after the
+/// per-type age decay) is below the floor (#54, [`SALIENCE_FLOOR`])
+/// are hidden too: a record stored under 0.2 is a dreg, and a record
+/// decayed under 0.2 is stale — neither is worth spending recall
+/// budget on. `get` does NOT use this — an explicit id fetch still
+/// returns a below-floor record.
 pub fn visible_records(records: &[Record], now: i64) -> Vec<&Record> {
     live_records(records, now)
         .into_iter()
         .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer())
-        .filter(|r| r.salience >= SALIENCE_FLOOR)
+        .filter(|r| effective_salience(r, now) >= SALIENCE_FLOOR as f64)
         .collect()
 }
 
@@ -2099,15 +2115,45 @@ fn span_matches(span: &str, term: &str) -> bool {
     }
 }
 
-/// Facts and preferences do not fade; episodes halve every 90 days.
-/// A year-old preference used to lose to a weak match from today.
-fn type_decay(rtype: RecordType, timestamp: i64, now: i64) -> f64 {
+/// Per-type salience half-life in days (#72): how long it takes a
+/// record's ranking salience to halve from age alone. Episodes fade
+/// fastest (90 days, as before — most episode detail is never needed
+/// again); facts and preferences fade slowly (365 days — a fact
+/// unrecalled for a year is probably dead, and the decay is what
+/// surfaces that); corrections NEVER decay (`None`) — they are
+/// authoritative, the record of what changed, so age alone must not
+/// demote them. The decay is ranking-time only (see [`type_decay`]),
+/// never a stored mutation.
+pub fn decay_half_life_days(rtype: RecordType) -> Option<f64> {
     match rtype {
-        RecordType::Episode => {
-            let age_days = (now.saturating_sub(timestamp).max(0) as f64) / 86_400.0;
-            0.5f64.powf(age_days / 90.0)
+        RecordType::Episode => Some(90.0),
+        RecordType::Fact | RecordType::Preference => Some(365.0),
+        RecordType::Correction => None,
+    }
+}
+
+/// Age-based salience decay (#72, ranking-time only — the stored
+/// salience never changes): a record's effective salience is its
+/// stored salience times `0.5 ^ (age_days / half_life)`, with the
+/// per-type half-life from [`decay_half_life_days`]. Corrections
+/// never decay. Age is counted in WHOLE days: a record written today
+/// has decay exactly 1.0 until tomorrow, so the #54 floor is stable
+/// within the day a record is written (a fresh record stored at
+/// exactly 0.2 stays visible; under continuous decay a second of age
+/// would already push it under the floor). Because the #54 floor
+/// ([`SALIENCE_FLOOR`]) applies to the EFFECTIVE salience (see
+/// [`visible_records`]), a decayed record can fall below the floor
+/// and leave recall entirely — a fact at 0.5 is invisible after ~482
+/// days unrecalled (365 × log2(2.5)), an episode at 0.5 after ~119
+/// days. That is the intended surfacing: decay is what retires stale
+/// knowledge, and the floor is where it leaves.
+fn type_decay(rtype: RecordType, timestamp: i64, now: i64) -> f64 {
+    match decay_half_life_days(rtype) {
+        Some(half_life) => {
+            let age_days = (now.saturating_sub(timestamp).max(0) / 86_400) as f64;
+            0.5f64.powf(age_days / half_life)
         }
-        _ => 1.0,
+        None => 1.0,
     }
 }
 
@@ -2134,7 +2180,9 @@ pub fn type_salience_multiplier(rtype: RecordType) -> f64 {
 /// days ~1.02×, and older records ~1.0×. It applies to facts,
 /// preferences and corrections only: episodes already carry recency
 /// in [`type_decay`], and applying both would double-count recency
-/// for episodes.
+/// for episodes. (Facts and preferences also decay now, #72, but on
+/// a 365-day half-life — the 30-day boost and the 365-day decay
+/// barely overlap, so the double-count there is negligible.)
 pub fn recency_factor(timestamp: i64, now: i64) -> f64 {
     let age_days = (now.saturating_sub(timestamp).max(0) as f64) / 86_400.0;
     1.0 + 0.5 * (-age_days / 30.0).exp()
@@ -2152,7 +2200,7 @@ fn salience_for_score(r: &Record) -> f64 {
 
 /// The per-record ranking multiplier, shared by the BM25, hybrid and
 /// vector legs so the three rankings stay consistent: salience ×
-/// type-decay (episodes only) × per-type salience (#18).
+/// per-type age decay (#72) × per-type salience (#18).
 fn rank_multiplier(r: &Record, now: i64) -> f64 {
     salience_for_score(r)
         * type_decay(r.rtype, r.timestamp, now)
@@ -3312,6 +3360,26 @@ pub struct AgedSummaryReport {
     pub summary_ids: Vec<u64>,
 }
 
+/// The ids `summarise_aged` would summarise (#43): live episodes
+/// older than [`AGED_SUMMARY_DAYS`] days whose effective salience is
+/// below [`AGED_SALIENCE_THRESHOLD`], and whose first 1–2 sentences
+/// are not already the whole text. Shared by `summarise_aged` and
+/// by `larp gc` (#77), which needs the count without writing.
+pub fn aged_summary_candidates(records: &[Record], now: i64) -> Vec<u64> {
+    let aged_cutoff = now - AGED_SUMMARY_DAYS * 86_400;
+    visible_records(records, now)
+        .into_iter()
+        .filter(|r| r.rtype == RecordType::Episode)
+        .filter(|r| r.timestamp <= aged_cutoff)
+        .filter(|r| effective_salience(r, now) < AGED_SALIENCE_THRESHOLD)
+        .filter(|r| {
+            let summary = first_sentences(&r.text, 2);
+            !summary.is_empty() && summary != r.text
+        })
+        .map(|r| r.id)
+        .collect()
+}
+
 /// Replace low-salience old episodes with a short summary (#43): a
 /// live episode older than [`AGED_SUMMARY_DAYS`] days whose effective
 /// salience (stored salience after the 90-day halving decay — see
@@ -3327,22 +3395,13 @@ pub struct AgedSummaryReport {
 pub fn summarise_aged(path: &Path) -> Result<AgedSummaryReport, String> {
     let data = read_file(path)?;
     let now = now_unix();
-    let aged_cutoff = now - AGED_SUMMARY_DAYS * 86_400;
+    let by_id: HashMap<u64, &Record> = data.records.iter().map(|r| (r.id, r)).collect();
     let mut report = AgedSummaryReport::default();
-    for r in visible_records(&data.records, now) {
-        if r.rtype != RecordType::Episode {
+    for id in aged_summary_candidates(&data.records, now) {
+        let Some(r) = by_id.get(&id) else {
             continue;
-        }
-        if r.timestamp > aged_cutoff {
-            continue;
-        }
-        if effective_salience(r, now) >= AGED_SALIENCE_THRESHOLD {
-            continue;
-        }
+        };
         let summary = first_sentences(&r.text, 2);
-        if summary.is_empty() || summary == r.text {
-            continue;
-        }
         let mut replacement = Record::new(RecordType::Correction, r.salience, 0, summary);
         replacement.supersedes = r.id;
         replacement.tags = r.tags.clone();
@@ -3825,25 +3884,24 @@ pub struct CompactReport {
 /// `.larp` file holding exactly those records — before anything is
 /// dropped. When nothing is removable the file is left untouched and
 /// no backup is created.
-pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
-    let _guard = acquire_lock(path)?;
-    let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let data = read_file(path)?;
-    let now = now_unix();
-    let live_ids: HashSet<u64> = live_records(&data.records, now)
-        .iter()
-        .map(|r| r.id)
-        .collect();
+/// The record ids `compact_merge_tombstones` would remove (#30):
+/// live merge pointers plus their dead targets, and dead records
+/// superseded by a live merged record. Forget markers are never in
+/// the set — removing one would revive its target (liveness depends
+/// on the marker superseding), so compaction keeps them. Shared by
+/// `compact_merge_tombstones` and by `larp gc` (#77/#78), which
+/// needs the count without writing.
+fn merge_tombstone_removal(records: &[Record], now: i64) -> HashSet<u64> {
+    let live_ids: HashSet<u64> = live_records(records, now).iter().map(|r| r.id).collect();
     // Live merge corrections (pointers and merged records) and the
     // dead records they supersede.
-    let live_merge_targets: HashSet<u64> = data
-        .records
+    let live_merge_targets: HashSet<u64> = records
         .iter()
         .filter(|r| live_ids.contains(&r.id) && (r.is_merge_pointer() || r.is_merge_record()))
         .map(|r| r.supersedes)
         .collect();
     let mut remove: HashSet<u64> = HashSet::new();
-    for r in &data.records {
+    for r in records {
         if r.is_forget_marker() {
             continue;
         }
@@ -3855,6 +3913,15 @@ pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
             remove.insert(r.id);
         }
     }
+    remove
+}
+
+pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
+    let _guard = acquire_lock(path)?;
+    let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let data = read_file(path)?;
+    let now = now_unix();
+    let remove = merge_tombstone_removal(&data.records, now);
     let pointers_removed = data
         .records
         .iter()
@@ -3898,6 +3965,788 @@ pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
     })
 }
 
+// ---------- Eviction, TTL & lifecycle (section H, #72–#80) ----------
+//
+// Every eviction step archives first or backs up first — the LARP-10
+// save-first rule applies to deletions. Forgetting via markers is
+// audit-preserving (the record stays in the file); anything that
+// actually removes bytes from the file saves those bytes to a
+// backup/archive file first. A live record's bytes are never deleted
+// without a backup.
+
+/// Copy whole records into a sibling file `<file>.<tag>-<unix_ts>.larp`
+/// (created exclusively, never overwriting), as a valid `.larp` file
+/// holding exactly those records — the `.larp` sibling of
+/// [`save_sibling_backup`], whose backups carry no suffix. Used by
+/// the eviction steps that must keep a readable copy of what they
+/// removed (`forget-below` #73).
+fn save_sibling_larp(path: &Path, tag: &str, records: &[&Record]) -> Result<PathBuf, String> {
+    let mut bytes = header_bytes();
+    for r in records {
+        bytes.extend_from_slice(&encode_frame_v3(r)?);
+    }
+    let base = format!("{}.{}-{}.larp", path.display(), tag, now_unix());
+    for n in 0..100u32 {
+        let candidate = if n == 0 {
+            PathBuf::from(&base)
+        } else {
+            PathBuf::from(format!(
+                "{}.{}-{}-{}.larp",
+                path.display(),
+                tag,
+                now_unix(),
+                n
+            ))
+        };
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                f.write_all(&bytes).map_err(|e| e.to_string())?;
+                f.sync_data().map_err(|e| e.to_string())?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!(
+        "could not create a unique backup for {tag} next to {}",
+        path.display()
+    ))
+}
+
+/// Live records whose effective salience is below `floor` (#73): the
+/// eviction candidates. Markers and merge pointers are never
+/// candidates (they carry no knowledge), and neither are superseded
+/// or expired records (already dead — nothing to forget). A record
+/// is below the floor either because it was stored low or because
+/// #72's decay dragged it there.
+pub fn below_floor_candidates(records: &[Record], now: i64, floor: f32) -> Vec<u64> {
+    live_records(records, now)
+        .into_iter()
+        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer())
+        .filter(|r| effective_salience(r, now) < floor as f64)
+        .map(|r| r.id)
+        .collect()
+}
+
+/// What a `larp forget-below` run (#73) did.
+#[derive(Debug, Clone, Default)]
+pub struct ForgetBelowReport {
+    /// Records forgotten (forget markers appended).
+    pub forgotten: usize,
+    /// Ids of the forgotten records, in file order.
+    pub forgotten_ids: Vec<u64>,
+    /// Where the forgotten records were saved first — a valid
+    /// `.larp` file holding exactly them — or `None` when nothing
+    /// was forgotten (or on a dry run).
+    pub backup: Option<PathBuf>,
+}
+
+/// Auto-forget below a salience floor (#73): live records whose
+/// effective salience (after #72's decay) is below `floor` are
+/// forgotten — their full data is saved first to a
+/// `<file>.forgotten-<ts>.larp` backup (a valid readable `.larp`
+/// file, not a text dump), then each is forgotten by appending a
+/// forget marker (audit-preserving: the record stays in the file,
+/// hidden, and forgetting the marker would revive it). The default
+/// floor is [`SALIENCE_FLOOR`] (0.2) — the #54 visibility floor, so
+/// the candidates are exactly the records already invisible.
+/// `--dry-run` reports what would be forgotten without changing
+/// anything (and writes no backup). Safe to run repeatedly: a
+/// forgotten record is not live, so the next run does not see it.
+pub fn forget_below(path: &Path, floor: f32, dry_run: bool) -> Result<ForgetBelowReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let ids = below_floor_candidates(&data.records, now, floor);
+    if dry_run || ids.is_empty() {
+        return Ok(ForgetBelowReport {
+            forgotten: ids.len(),
+            forgotten_ids: ids,
+            backup: None,
+        });
+    }
+    let victims: Vec<&Record> = data
+        .records
+        .iter()
+        .filter(|r| ids.contains(&r.id))
+        .collect();
+    let backup = save_sibling_larp(path, "forgotten", &victims)?;
+    for id in &ids {
+        append_record(path, forget_marker(*id))?;
+    }
+    Ok(ForgetBelowReport {
+        forgotten: ids.len(),
+        forgotten_ids: ids,
+        backup: Some(backup),
+    })
+}
+
+/// Minimum recorded recalls before zero-credit eviction (#75) may
+/// evict anything: 50. A fresh file with no history evicts nothing.
+pub const ZERO_CREDIT_MIN_RECALLS: usize = 50;
+
+/// How many times each record id was returned, across ledger
+/// entries — the ledger return count (#75/#79). The honest
+/// "was this useful" measure we have: a record returned 20 times
+/// earned its keep, one returned never did not.
+pub fn ledger_return_counts(entries: &[RecallLedgerEntry]) -> HashMap<u64, usize> {
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for e in entries {
+        for id in &e.record_ids {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Zero-credit eviction candidates (#75): live, visible, non-marker,
+/// non-pointer records with zero ledger returns that have had their
+/// chance — at least `min_recalls` recalls recorded since the record
+/// was created. The "since creation" gate is what makes this honest
+/// and idempotent: a record created after the recall history has had
+/// no chance yet (a fresh file evicts nothing), and a summary a `gc`
+/// run just created has had zero recalls since its creation, so the
+/// next `gc` does not evict its own summaries. Corrections are never
+/// candidates: forgetting a correction revives the record it
+/// supersedes, so evicting one would resurrect the knowledge it
+/// replaced — a correction's usefulness is inherited from the record
+/// it corrects. Below-floor records are not candidates either
+/// (visible_records already excludes them; #73 owns that floor).
+pub fn zero_credit_candidates(
+    records: &[Record],
+    entries: &[RecallLedgerEntry],
+    min_recalls: usize,
+    now: i64,
+) -> Vec<u64> {
+    let returns = ledger_return_counts(entries);
+    visible_records(records, now)
+        .into_iter()
+        .filter(|r| r.rtype != RecordType::Correction)
+        .filter(|r| returns.get(&r.id).copied().unwrap_or(0) == 0)
+        .filter(|r| entries.iter().filter(|e| e.ts >= r.timestamp).count() >= min_recalls)
+        .map(|r| r.id)
+        .collect()
+}
+
+/// What a `larp evict-zero-credit` run (#75) did.
+#[derive(Debug, Clone, Default)]
+pub struct ZeroCreditReport {
+    /// Records summarised (a summary correction now supersedes them).
+    pub summarised: usize,
+    /// Records forgotten (forget markers appended).
+    pub forgotten: usize,
+    /// Ids of the new summary records, in source order.
+    pub summary_ids: Vec<u64>,
+    /// Ids of the forgotten records, in source order.
+    pub forgotten_ids: Vec<u64>,
+}
+
+/// Summarise a record the way #43 does: its first 1–2 sentences as a
+/// correction superseding it (`larp.kind=summary`), same salience,
+/// same tags. Returns the new summary's id, or `None` when the
+/// summary would be the whole text already (nothing to shrink — the
+/// caller still forgets the original; the eviction is the point).
+fn summarise_one(path: &Path, r: &Record) -> Result<Option<u64>, String> {
+    let summary = first_sentences(&r.text, 2);
+    if summary.is_empty() || summary == r.text {
+        return Ok(None);
+    }
+    let mut replacement = Record::new(RecordType::Correction, r.salience, 0, summary);
+    replacement.supersedes = r.id;
+    replacement.tags = r.tags.clone();
+    replacement
+        .meta
+        .push((META_KIND.to_string(), KIND_SUMMARY.to_string()));
+    let id = append_record(path, replacement)?;
+    Ok(Some(id))
+}
+
+/// TRACE credit drives eviction (#75): live records with zero ledger
+/// returns after at least `min_recalls` recorded recalls are
+/// summarised first (extractive 1–2 sentence summary via a
+/// superseding correction, like #43 — the summary stays live) and
+/// the original is then forgotten (a forget marker on top of the
+/// summary, so the eviction sticks even if the summary is later
+/// forgotten: the marker keeps the original dead). A record whose
+/// summary would be its whole text is forgotten without a summary.
+/// `--dry-run` reports without changing anything. Safe to run
+/// repeatedly: a forgotten record is not live, and a summary is a
+/// correction (never a candidate), so the next run finds nothing
+/// new — and the per-record "recalls since creation" gate means a
+/// summary created by this run can never be a candidate in the next.
+pub fn evict_zero_credit(
+    path: &Path,
+    min_recalls: usize,
+    dry_run: bool,
+) -> Result<ZeroCreditReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let entries = read_ledger(path);
+    let ids = zero_credit_candidates(&data.records, &entries, min_recalls, now);
+    if dry_run {
+        // Count the summaries a real run would write (a record whose
+        // first 1–2 sentences already are its whole text gets none).
+        let by_id: HashMap<u64, &Record> = data.records.iter().map(|r| (r.id, r)).collect();
+        let summarised = ids
+            .iter()
+            .filter(|id| {
+                by_id.get(id).is_some_and(|r| {
+                    let s = first_sentences(&r.text, 2);
+                    !s.is_empty() && s != r.text
+                })
+            })
+            .count();
+        return Ok(ZeroCreditReport {
+            summarised,
+            forgotten: ids.len(),
+            forgotten_ids: ids,
+            ..Default::default()
+        });
+    }
+    let mut report = ZeroCreditReport::default();
+    let by_id: HashMap<u64, &Record> = data.records.iter().map(|r| (r.id, r)).collect();
+    for id in &ids {
+        let Some(r) = by_id.get(id) else {
+            continue;
+        };
+        if let Some(summary_id) = summarise_one(path, r)? {
+            report.summary_ids.push(summary_id);
+            report.summarised += 1;
+        }
+        append_record(path, forget_marker(*id))?;
+        report.forgotten_ids.push(*id);
+        report.forgotten += 1;
+    }
+    Ok(report)
+}
+
+/// What a `larp end-session` run (#76) did.
+#[derive(Debug, Clone, Default)]
+pub struct EndSessionReport {
+    /// Episodes forgotten (forget markers appended).
+    pub forgotten: usize,
+    /// Ids of the forgotten episodes, in file order.
+    pub forgotten_ids: Vec<u64>,
+}
+
+/// Promote a session-scoped episode (#76): remove its session
+/// scoping so a later `larp end-session` leaves it alone. larp has
+/// no in-place rewrite (corrections are new records that supersede
+/// old ones), so promotion appends a correction carrying the
+/// episode's text, salience, TTL and tags, with all its metadata
+/// except `larp.session`, marked `larp.promoted_from=episode` — and
+/// superseding the episode. The episode itself is then superseded
+/// (not live), and the correction is a correction, not an episode,
+/// so `end-session` (episodes only) skips it on both counts. The
+/// text is preserved verbatim, so recall shows the same memory
+/// under its new id; the full history stays in the file for audit.
+/// Errors when the record does not exist, is not live, is not an
+/// episode, or carries no session tag.
+pub fn promote_record(path: &Path, id: u64) -> Result<u64, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let r = data
+        .records
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| format!("no such record #{id}"))?;
+    if r.rtype != RecordType::Episode {
+        return Err(format!(
+            "record #{id} is a {}, not an episode (only episodes are session-scoped)",
+            r.rtype.name()
+        ));
+    }
+    if meta_value(r, META_SESSION).is_none() {
+        return Err(format!("record #{id} is not session-scoped"));
+    }
+    if !live_records(&data.records, now)
+        .iter()
+        .any(|live| live.id == id)
+    {
+        return Err(format!("record #{id} is not live"));
+    }
+    let mut replacement = Record::new(
+        RecordType::Correction,
+        r.salience,
+        r.ttl_secs,
+        r.text.clone(),
+    );
+    replacement.supersedes = id;
+    replacement.tags = r.tags.clone();
+    replacement.meta = r
+        .meta
+        .iter()
+        .filter(|(k, _)| k != META_SESSION)
+        .cloned()
+        .collect();
+    replacement.meta.push((
+        META_PROMOTED_FROM.to_string(),
+        RecordType::Episode.name().to_string(),
+    ));
+    append_record(path, replacement)
+}
+
+/// End a session (#76): forget every live episode carrying the
+/// session tag `larp.session=<session_id>` that was NOT promoted.
+/// Promotion supersedes the episode with a correction, so a promoted
+/// episode is not live (and is not an episode any more) — the live
+/// episodes carrying the tag are by definition the unpromoted ones.
+/// Facts, preferences and corrections are never session-scoped, so
+/// they are untouched even when they carry the tag by hand. Ending a
+/// session with no live episodes is a no-op with an empty report.
+/// Safe to run repeatedly: a forgotten episode is not live, so the
+/// next run finds nothing.
+pub fn end_session(path: &Path, session_id: &str) -> Result<EndSessionReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let ids: Vec<u64> = live_records(&data.records, now)
+        .into_iter()
+        .filter(|r| r.rtype == RecordType::Episode)
+        .filter(|r| meta_value(r, META_SESSION) == Some(session_id))
+        .map(|r| r.id)
+        .collect();
+    let mut report = EndSessionReport::default();
+    for id in &ids {
+        append_record(path, forget_marker(*id))?;
+        report.forgotten_ids.push(*id);
+        report.forgotten += 1;
+    }
+    Ok(report)
+}
+
+// ---------- Archives (#79/#80) ----------
+
+/// Archive files next to a data file (#80): `<file>.archive-*.larp`,
+/// sorted by name (so the oldest archive's copy of a record wins on
+/// an id collision). A relative file with no directory component
+/// searches the current directory.
+pub fn archive_paths(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let prefix = format!("{name}.archive-");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str() {
+                if n.starts_with(&prefix) && n.ends_with(".larp") {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// All records in the archive files (#80), merged, deduped by id
+/// (first occurrence wins). A file that cannot be read is skipped:
+/// archives are backups, and a torn one must not break an archive
+/// search. Default recall never calls this — only `recall --archive`.
+pub fn read_archives(path: &Path) -> Vec<Record> {
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut out: Vec<Record> = Vec::new();
+    for ap in archive_paths(path) {
+        if let Ok(data) = read_file(&ap) {
+            for r in data.records {
+                if seen.insert(r.id) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The archive file for a date (#79): `<file>.archive-<YYYY-MM-DD>.larp`.
+fn archive_path_for(path: &Path, date: (i64, u32, u32)) -> PathBuf {
+    let (y, m, d) = date;
+    PathBuf::from(format!(
+        "{}.archive-{y:04}-{m:02}-{d:02}.larp",
+        path.display()
+    ))
+}
+
+/// What a `larp gc --keep N` step (#79) did.
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveReport {
+    /// Records archived (and forgotten in the main file).
+    pub archived: usize,
+    /// Ids of the archived records, in value order (lowest first).
+    pub archived_ids: Vec<u64>,
+    /// The archive file they were written to, or `None` when
+    /// nothing was archived (or on a dry run).
+    pub archive_path: Option<PathBuf>,
+    /// Live records kept in the main file.
+    pub kept: usize,
+}
+
+/// Retain the `keep` highest-value live records, archive the rest
+/// (#79). VALUE is defined explicitly: ledger return count first
+/// (the honest "was this useful" measure — see
+/// [`ledger_return_counts`]), effective salience as the tiebreak,
+/// lowest id last for determinism. With an empty ledger there are no
+/// return counts, so the ranking falls back to effective salience
+/// alone. The archived records are written to a dated file
+/// `<file>.archive-<YYYY-MM-DD>.larp` — a valid readable `.larp`
+/// file holding them with their original ids — merging into today's
+/// archive when one already exists (ids already archived are not
+/// duplicated), and then forgotten in the main file via markers
+/// (audit-preserving: the record stays in the file, hidden).
+/// `--dry-run` reports without changing anything. Safe to run
+/// repeatedly: an archived record is not live, so the next run does
+/// not see it.
+pub fn archive_low_value(path: &Path, keep: usize, dry_run: bool) -> Result<ArchiveReport, String> {
+    let data = read_file(path)?;
+    let now = now_unix();
+    let entries = read_ledger(path);
+    let returns = ledger_return_counts(&entries);
+    let mut ranked: Vec<&Record> = live_records(&data.records, now)
+        .into_iter()
+        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer())
+        .collect();
+    ranked.sort_by(|a, b| {
+        returns
+            .get(&b.id)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&returns.get(&a.id).copied().unwrap_or(0))
+            .then(
+                effective_salience(b, now)
+                    .partial_cmp(&effective_salience(a, now))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(a.id.cmp(&b.id))
+    });
+    if ranked.len() <= keep {
+        return Ok(ArchiveReport {
+            kept: ranked.len(),
+            ..Default::default()
+        });
+    }
+    let victims: Vec<&Record> = ranked[keep..].to_vec();
+    let victim_ids: Vec<u64> = victims.iter().map(|r| r.id).collect();
+    if dry_run {
+        return Ok(ArchiveReport {
+            archived: victims.len(),
+            archived_ids: victim_ids,
+            kept: keep,
+            ..Default::default()
+        });
+    }
+    let archive_path = archive_path_for(path, civil_from_unix(now));
+    let mut all: Vec<Record> = match read_file(&archive_path) {
+        Ok(existing) => existing.records,
+        Err(_) => Vec::new(),
+    };
+    let have: HashSet<u64> = all.iter().map(|r| r.id).collect();
+    for r in &victims {
+        if !have.contains(&r.id) {
+            all.push((*r).clone());
+        }
+    }
+    write_file(&archive_path, &all)?;
+    for id in &victim_ids {
+        append_record(path, forget_marker(*id))?;
+    }
+    Ok(ArchiveReport {
+        archived: victims.len(),
+        archived_ids: victim_ids,
+        archive_path: Some(archive_path),
+        kept: keep,
+    })
+}
+
+// ---------- Garbage collection (#77) ----------
+
+/// Options for [`gc_maintenance`].
+#[derive(Debug, Clone)]
+pub struct GcOptions {
+    /// Report what would happen without changing anything.
+    pub dry_run: bool,
+    /// Retain this many highest-value live records, archive the
+    /// rest (#79). `None` skips the archive step.
+    pub keep: Option<usize>,
+    /// Minimum recorded recalls before zero-credit eviction (#75).
+    pub min_recalls: usize,
+    /// Salience floor for the auto-forget step (#73).
+    pub floor: f32,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        GcOptions {
+            dry_run: false,
+            keep: None,
+            min_recalls: ZERO_CREDIT_MIN_RECALLS,
+            floor: SALIENCE_FLOOR,
+        }
+    }
+}
+
+/// What a `larp gc` run (#77) did.
+#[derive(Debug, Clone, Default)]
+pub struct GcReport {
+    /// Dedup clusters merged (#23/#24).
+    pub merged_clusters: usize,
+    /// Size-3+ clusters distilled into one medoid record (#24).
+    pub distilled: usize,
+    /// Merge pointers appended (#23/#24).
+    pub pointers: usize,
+    /// Cluster members superseded.
+    pub superseded: usize,
+    /// Aged episodes summarised (#43).
+    pub summarised_aged: usize,
+    /// Records forgotten below the floor (#73).
+    pub forgotten_below_floor: usize,
+    /// Ids forgotten below the floor.
+    pub forgotten_below_floor_ids: Vec<u64>,
+    /// Backup holding the below-floor records, if any (#73).
+    pub below_floor_backup: Option<PathBuf>,
+    /// Zero-credit records summarised (#75).
+    pub zero_credit_summarised: usize,
+    /// Zero-credit records forgotten (#75).
+    pub zero_credit_forgotten: usize,
+    /// Ids of the zero-credit summary records.
+    pub zero_credit_summary_ids: Vec<u64>,
+    /// Merge tombstones removed by compaction (#78): pointers +
+    /// targets.
+    pub tombstones_removed: usize,
+    /// Backup holding the compacted tombstones, if any (#30).
+    pub tombstone_backup: Option<PathBuf>,
+    /// Records archived by the `--keep` step (#79).
+    pub archived: usize,
+    /// Archive file, if the `--keep` step archived anything.
+    pub archive_path: Option<PathBuf>,
+    /// Live records left in the file.
+    pub kept_live: usize,
+    /// File bytes before / after.
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Estimated tokens saved per recall (aged-summary + dedup
+    /// savings, measured before the run like `larp sleep` does).
+    /// Forgotten records save no recall tokens — below-floor and
+    /// zero-credit records were already invisible or never
+    /// returned — they save load and scan cost instead.
+    pub tokens_saved: usize,
+}
+
+/// Tokens one `gc` run saves per recall, measured before the run
+/// like [`sleep_maintenance`] does: aged-summary savings (old text
+/// minus the 1–2 sentence summary) plus the dedup dry-run saving.
+fn gc_tokens_saved_estimate(records: &[Record], now: i64) -> usize {
+    let mut saved = 0usize;
+    for id in aged_summary_candidates(records, now) {
+        if let Some(r) = records.iter().find(|r| r.id == id) {
+            let summary = first_sentences(&r.text, 2);
+            saved += record_recall_tokens(r).saturating_sub(record_recall_tokens(&Record::new(
+                RecordType::Correction,
+                r.salience,
+                0,
+                summary,
+            )));
+        }
+    }
+    saved += dedup_dry_run(records, None, now).total_tokens_saved;
+    saved
+}
+
+/// One command that dedups, merges, summarises, expires and compacts
+/// (#77), in a safe order:
+///
+/// 1. dedup-apply merging (#23/#24),
+/// 2. aged summarisation (#43),
+/// 3. auto-forget below the floor (#73),
+/// 4. zero-credit summarise-and-forget (#75),
+/// 5. tombstone compaction (#30/#78),
+/// 6. `--keep` archiving (#79, only when `keep` is set).
+///
+/// Every step archives first or backs up first (see the section
+/// header): forgetting is marker-based, compaction saves a backup.
+/// `larp gc` subsumes `larp sleep` (#48) for the summarisation
+/// steps — sleep stays as the lighter nightly entry point.
+/// Idempotent: a second run reports 0 changes — dedup finds no live
+/// cluster left, aged summarisation finds no old low-salience
+/// episode left, forget-below finds no live below-floor record, the
+/// zero-credit gate (recalls since creation) never fires on a summary
+/// this run just created, and compaction finds no tombstone left.
+/// `--dry-run` reports the same numbers without changing anything.
+pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String> {
+    let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let before = read_file(path)?;
+    let now = now_unix();
+    let tokens_saved = gc_tokens_saved_estimate(&before.records, now);
+    if opts.dry_run {
+        let dry = dedup_dry_run(&before.records, None, now);
+        let (merged_clusters, distilled, pointers, superseded) = dedup_plan_counts(&dry.clusters);
+        let summarised_aged = aged_summary_candidates(&before.records, now).len();
+        let below_ids = below_floor_candidates(&before.records, now, opts.floor);
+        let entries = read_ledger(path);
+        let zero_ids = zero_credit_candidates(&before.records, &entries, opts.min_recalls, now);
+        let zero_summarised = zero_ids
+            .iter()
+            .filter(|id| {
+                before
+                    .records
+                    .iter()
+                    .find(|r| &r.id == *id)
+                    .is_some_and(|r| {
+                        let s = first_sentences(&r.text, 2);
+                        !s.is_empty() && s != r.text
+                    })
+            })
+            .count();
+        let tombstones = merge_tombstone_removal(&before.records, now).len();
+        // Predicted live count after the run, computed on the
+        // pre-run file: dedup folds each cluster to one live record
+        // (net -superseded +distilled); aged summarisation replaces
+        // one live record with one (net 0); forget-below removes
+        // records that were already invisible, so it does not move
+        // the visible count; zero-credit removes visible records;
+        // the keep step archives down to `keep`. Steps can overlap
+        // on the same record (a dedup member can also be a
+        // zero-credit candidate), so this is a prediction, not a
+        // promise — the real run re-reads the file at every step.
+        let visible_now = visible_records(&before.records, now).len();
+        let after_steps = visible_now
+            .saturating_sub(superseded)
+            .saturating_add(distilled)
+            .saturating_sub(zero_ids.len());
+        let archived = match opts.keep {
+            Some(keep) => after_steps.saturating_sub(keep),
+            None => 0,
+        };
+        let kept_live = after_steps.saturating_sub(archived);
+        return Ok(GcReport {
+            merged_clusters,
+            distilled,
+            pointers,
+            superseded,
+            summarised_aged,
+            forgotten_below_floor: below_ids.len(),
+            forgotten_below_floor_ids: below_ids,
+            zero_credit_summarised: zero_summarised,
+            zero_credit_forgotten: zero_ids.len(),
+            tombstones_removed: tombstones,
+            archived,
+            kept_live,
+            bytes_before,
+            bytes_after: bytes_before,
+            tokens_saved,
+            ..Default::default()
+        });
+    }
+    let merged = apply_dedup(path)?;
+    let aged = summarise_aged(path)?;
+    let below = forget_below(path, opts.floor, false)?;
+    let zero = evict_zero_credit(path, opts.min_recalls, false)?;
+    let compacted = compact_merge_tombstones(path)?;
+    let archived_report = match opts.keep {
+        Some(keep) => archive_low_value(path, keep, false)?,
+        None => ArchiveReport::default(),
+    };
+    let bytes_after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let after = read_file(path)?;
+    let kept_live = visible_records(&after.records, now_unix()).len();
+    Ok(GcReport {
+        merged_clusters: merged.clusters,
+        distilled: merged.distilled,
+        pointers: merged.pointers,
+        superseded: merged.superseded,
+        summarised_aged: aged.summarised,
+        forgotten_below_floor: below.forgotten,
+        forgotten_below_floor_ids: below.forgotten_ids,
+        below_floor_backup: below.backup,
+        zero_credit_summarised: zero.summarised,
+        zero_credit_forgotten: zero.forgotten,
+        zero_credit_summary_ids: zero.summary_ids,
+        tombstones_removed: compacted.pointers_removed + compacted.targets_removed,
+        tombstone_backup: compacted.backup,
+        archived: archived_report.archived,
+        archive_path: archived_report.archive_path,
+        kept_live,
+        bytes_before,
+        bytes_after,
+        tokens_saved,
+    })
+}
+
+/// Dedup plan counts (#77 dry-run): from the dry-run clusters,
+/// how many clusters / distilled records / pointers / superseded
+/// members an apply would produce. Size-2 keeps the canonical live
+/// (1 pointer, 1 superseded); size-k≥3 distills one medoid record
+/// (1 distilled, k−1 pointers, k superseded).
+fn dedup_plan_counts(clusters: &[DedupClusterReport]) -> (usize, usize, usize, usize) {
+    let mut distilled = 0usize;
+    let mut pointers = 0usize;
+    let mut superseded = 0usize;
+    for c in clusters {
+        let k = c.member_ids.len();
+        if k >= 3 {
+            distilled += 1;
+        }
+        pointers += k - 1;
+        superseded += if k == 2 { 1 } else { k };
+    }
+    (clusters.len(), distilled, pointers, superseded)
+}
+
+/// Render a [`GcReport`] as the `larp gc` output (#77).
+pub fn gc_report_text(report: &GcReport) -> String {
+    let mut out = format!(
+        "gc: merged {} clusters ({} distilled, {} pointers, {} superseded), summarised {} aged episodes, forgot {} below floor, summarised {} zero-credit, forgot {} zero-credit, compacted {} tombstones, archived {}, {} live records kept, {} -> {} bytes, saved ~{} tokens per recall",
+        report.merged_clusters,
+        report.distilled,
+        report.pointers,
+        report.superseded,
+        report.summarised_aged,
+        report.forgotten_below_floor,
+        report.zero_credit_summarised,
+        report.zero_credit_forgotten,
+        report.tombstones_removed,
+        report.archived,
+        report.kept_live,
+        report.bytes_before,
+        report.bytes_after,
+        report.tokens_saved
+    );
+    if let Some(b) = &report.below_floor_backup {
+        out.push_str(&format!(
+            "
+  below-floor backup: {}",
+            b.display()
+        ));
+    }
+    if let Some(b) = &report.tombstone_backup {
+        out.push_str(&format!(
+            "
+  tombstone backup: {}",
+            b.display()
+        ));
+    }
+    if let Some(a) = &report.archive_path {
+        out.push_str(&format!(
+            "
+  archive: {}",
+            a.display()
+        ));
+    }
+    out
+}
+
 // ---------- Maintenance ----------
 
 /// Rewrite the file dropping expired and superseded records (correction
@@ -3922,23 +4771,75 @@ pub fn compact(path: &Path) -> Result<usize, String> {
 
 /// One-line-per-record stats body (the `file:` line is added by callers
 /// that know the path). Shared by the CLI `stats` command and the MCP
-/// `stats` tool so they can never disagree.
+/// `stats` tool so they can never disagree. The budget warning uses
+/// the default threshold (see [`stats_text_budget`]).
 pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
+    stats_text_budget(records, size, now, DEFAULT_BUDGET_WARN_TOKENS)
+}
+
+/// Default file-level budget-warning threshold (#74): 10,000 tokens.
+/// A file whose full recall would cost more than this earns a warning
+/// line in `stats` — the growth is visible before it hurts. Override
+/// with `larp stats --budget-warn <tokens>` or the MCP `stats`
+/// `budget_warn` argument.
+pub const DEFAULT_BUDGET_WARN_TOKENS: usize = 10_000;
+
+/// What a full recall of the file would cost (#74): the sum of
+/// [`Record::est_tokens`] over the records a recall would actually
+/// return ([`visible_records`] — live, not superseded/expired, not
+/// markers or pointers, at or above the salience floor). This is the
+/// same number `stats` prints as `live_tokens_est`.
+pub fn full_recall_cost(records: &[Record], now: i64) -> usize {
+    visible_records(records, now)
+        .iter()
+        .map(|r| r.est_tokens())
+        .sum()
+}
+
+/// The budget-warning line (#74), or `None` when the file is under
+/// the threshold: `budget warning: full recall would cost N tokens
+/// (over X)`. The cost is [`full_recall_cost`]; the comparison is
+/// strict — exactly at the threshold earns no warning.
+pub fn budget_warning_line(cost: usize, threshold: usize) -> Option<String> {
+    if cost > threshold {
+        Some(format!(
+            "budget warning: full recall would cost {cost} tokens (over {threshold})"
+        ))
+    } else {
+        None
+    }
+}
+
+/// [`stats_text`] with an explicit budget-warning threshold (#74).
+/// When the full-recall cost exceeds `budget_warn`, the warning line
+/// from [`budget_warning_line`] is appended after `live_range_ts`.
+pub fn stats_text_budget(records: &[Record], size: u64, now: i64, budget_warn: usize) -> String {
+    let stats = stats_text_inner(records, size, now);
+    match budget_warning_line(full_recall_cost(records, now), budget_warn) {
+        Some(w) => format!("{stats}\n{w}"),
+        None => stats,
+    }
+}
+
+fn stats_text_inner(records: &[Record], size: u64, now: i64) -> String {
     let all_live = live_records(records, now);
     let markers = all_live.iter().filter(|r| r.is_forget_marker()).count();
     // Merge pointers (#23/#24) are live corrections, but like forget
     // markers they carry no knowledge — they are counted on their own
     // line, not as live memories and not as superseded records.
     let pointers = all_live.iter().filter(|r| r.is_merge_pointer()).count();
-    // #54: below-floor records are live but hidden from every surface
-    // (see `visible_records`); they get their own line, not the
-    // superseded/expired bucket — they are neither superseded nor
-    // expired, just too low-salience to show.
+    let live: Vec<&Record> = visible_records(records, now);
+    // #54/#72: below-floor records are live but hidden from every
+    // surface (see `visible_records`); they get their own line, not
+    // the superseded/expired bucket — they are neither superseded nor
+    // expired, just too low-salience (stored or decayed) to show.
+    // Computed as live non-marker non-pointer records outside the
+    // visible set, so the counts still partition the file exactly.
+    let visible_ids: HashSet<u64> = live.iter().map(|r| r.id).collect();
     let below_floor = all_live
         .iter()
-        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer() && r.salience < SALIENCE_FLOOR)
+        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer() && !visible_ids.contains(&r.id))
         .count();
-    let live: Vec<&Record> = visible_records(records, now);
     let total = records.len();
     let mut by_type = [0usize; 4];
     for r in &live {

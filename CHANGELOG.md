@@ -570,6 +570,122 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   marker is a first line (not a suffix) so the page still ends
   with its `next cursor:` line.
 
+- **Eviction, TTL & lifecycle, section H (#72–#80):** every
+  eviction step archives first or backs up first — the LARP-10
+  save-first rule applies to deletions. Forgetting via markers is
+  audit-preserving (the record stays in the file); anything that
+  actually removes bytes from the file saves those bytes to a
+  backup/archive file first. `larp gc` is safe to run repeatedly
+  (a second run reports 0 changes).
+- **Salience decay for all types (#72):** the age-based decay
+  multiplier extends from episodes-only to all types, with
+  per-type half-lives — episodes 90 days (as before), facts and
+  preferences 365 days, corrections NEVER (they are authoritative).
+  The decay is ranking-time only, never a stored mutation. The
+  #54 floor (0.2) now applies to the EFFECTIVE salience (stored
+  salience after decay), so a decayed record can fall below the
+  floor and leave recall — a fact at 0.5 is invisible after ~482
+  days unrecalled, an episode at 0.5 after ~119 days. That is the
+  intended surfacing. Age is counted in WHOLE days, so a record
+  written today has decay exactly 1.0 until tomorrow and the floor
+  is stable within the write day (a fresh record stored at exactly
+  0.2 stays visible). 9-query bench unchanged (BM25 5/9, vector
+  7/9, hybrid 7/9, hybrid any-hit@5 8/9 — bench records are fresh,
+  so the decay is ~1.0 for all of them). One existing test fixture
+  changed with it: the #43 test's 100-day-old fact at salience 0.2
+  now decays to ~0.165 and would hide from `visible_records`, so
+  it is stored at 0.3 instead (still low, still untouched by
+  aged summarisation since it is not an episode).
+- **Auto-forget below a salience floor (#73):** `larp
+  forget-below [<floor>] [--dry-run]` (default floor 0.2, the #54
+  visibility floor) finds live records whose effective salience is
+  below the floor, saves their full data first to a
+  `<file>.forgotten-<ts>.larp` backup — a valid readable `.larp`
+  file holding exactly them, not a text dump — then forgets them
+  with markers. `--dry-run` reports what would be forgotten
+  without changing anything (and writes no backup).
+- **File-level budget warning (#74):** library function
+  `full_recall_cost` (sum of `est_tokens` over the records a full
+  recall would return) and a warning line in `larp stats` (CLI +
+  MCP `stats`) when the cost exceeds a threshold — `budget
+  warning: full recall would cost N tokens (over X)`. Default
+  threshold 10,000 tokens; override with `larp stats
+  --budget-warn <tokens>` or the MCP `stats` `budget_warn`
+  argument. The MCP stats cache is keyed on the threshold too, so
+  a text cached with one threshold is never served for another.
+  The cost is the same number stats already prints as
+  `live_tokens_est`.
+- **TRACE credit drives eviction (#75):** `larp
+  evict-zero-credit [--recalls N] [--dry-run]` (default N = 50)
+  summarises then forgets live non-correction records with zero
+  ledger returns — but only after at least N recalls recorded
+  SINCE the record was created (the per-record gate is what makes
+  this honest: a fresh file with no history evicts nothing, and a
+  summary a `gc` run just created has had zero recalls since its
+  creation, so the next `gc` never evicts its own summaries).
+  Corrections are never candidates: forgetting a correction
+  revives the record it supersedes. The summary is an extractive
+  1–2 sentence correction superseding the original (like #43),
+  and the original is then forgotten with a marker on top, so the
+  eviction sticks even if the summary is later forgotten.
+- **Session-scoped episodes (#76):** `larp remember --session
+  <id>` (CLI `remember` is now an alias for `append`) and the MCP
+  `remember` `session` argument tag an episode with
+  `larp.session=<id>`; facts, preferences and corrections are
+  never session-scoped (passing `--session` / `session` with
+  another type is an error). `larp promote <id>` removes the
+  scoping by appending a correction carrying the episode's text,
+  salience, TTL and tags — all metadata except `larp.session`,
+  marked `larp.promoted_from=episode` — superseding the episode.
+  `larp end-session [<id>]` (default: the `LARP_SESSION`
+  environment variable, else an error) forgets every live
+  unpromoted episode carrying that session tag; ending a session
+  with no live episodes is a no-op with a clear message.
+- **`larp gc` (#77):** one command that dedups, merges,
+  summarises, expires and compacts, in a safe order: (1)
+  dedup-apply merging (#23/#24), (2) aged summarisation (#43),
+  (3) auto-forget below the floor (#73), (4) zero-credit
+  summarise-and-forget (#75), (5) tombstone compaction (#30/#78),
+  (6) `--keep` archiving (#79, only with `--keep`). It reports
+  records merged, summarised, forgotten, tombstones compacted,
+  records archived, live records kept, bytes before/after and
+  tokens saved per recall, and is idempotent — a second run
+  reports 0 changes. `--dry-run` reports the same numbers without
+  changing anything (counts are computed on the pre-run file, so
+  steps that overlap on the same record make them a prediction,
+  not a promise). `larp gc` subsumes `larp sleep` (#48) for the
+  summarisation steps; `sleep` stays as the lighter nightly entry
+  point. Cache note, verified not fixed: `gc` is CLI-only, and
+  every MCP cache is keyed on the file stat, so a `gc` run while
+  the server is alive is a cache miss on the next call, not a
+  stale hit — no cache change was needed.
+- **Compaction drops tombstones (#78):** `larp gc`'s final step is
+  #30's `compact_merge_tombstones`, wired in as step (5). The
+  forget-marker distinction, verified in code and documented:
+  merge tombstones (live merge pointers + their dead targets) are
+  dropped by compaction, but FORGET MARKERS are kept — removing
+  one would revive its target, since liveness depends on the
+  marker superseding.
+- **`larp gc --keep 500` (#79):** retain the N highest-value live
+  records, archive the rest to a dated file
+  `<file>.archive-<YYYY-MM-DD>.larp` (a valid readable `.larp`
+  file holding them with their original ids, merging into today's
+  archive when one already exists) and forget them in the main
+  file via markers. VALUE is defined explicitly: ledger return
+  count first (the honest "was this useful" measure), effective
+  salience as the tiebreak, lowest id last for determinism. With
+  an empty ledger the ranking falls back to effective salience
+  alone.
+- **Archive, don't delete (#80):** CLI `larp recall --archive`
+  and MCP recall `archive: true` search the archive files
+  (`<file>.archive-*.larp` next to the main file, all of them
+  merged, deduped by id) INSTEAD of the main file, with the same
+  summary rendering and budget. Default recall never touches
+  archives. Archive recall is BM25-only (no sidecar for
+  archives), carries no etag, uses no recall/ranking/bundle
+  cache, and is not logged to the ledger. With no archive files
+  present it returns "no memories found", not an error.
+
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
 

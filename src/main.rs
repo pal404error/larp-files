@@ -11,15 +11,18 @@ use larp_memory::sidecar::{
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, apply_dedup, budget_preset, compact,
     compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, dict_path,
-    display_tags, display_text_mode, dump_markdown, export_jsonl, extract_preferences,
-    find_duplicate, forget_marker, hybrid_search_filtered, import_jsonl, ledger_file_stat,
-    live_records, long_episode_warning, now_unix, parse_markdown, picked_display_text,
-    qa_cache_ids, read_file, read_ledger, recall_with, receipt_line, record_summary_line,
-    repair_file, search_filtered, sleep_maintenance, sleep_report_text, split_sentences,
-    stats_text, store_record, summarise_aged, summarise_session, token_counter, tokens_report,
-    top_returned_ids, train_dict, type_counts, verify_file, visible_records, Filter,
-    RecallLedgerEntry, RecallOptions, Record, RecordType, RememberOutcome, TruncateMode, META_TLDR,
-    MMR_LAMBDA_DEFAULT, SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS,
+    display_tags, display_text_mode, dump_markdown, end_session, evict_zero_credit, export_jsonl,
+    extract_preferences, find_duplicate, forget_below, forget_marker, gc_maintenance,
+    gc_report_text, hybrid_search_filtered, import_jsonl, ledger_file_stat, live_records,
+    long_episode_warning, now_unix, parse_markdown, picked_display_text, promote_record,
+    qa_cache_ids, read_archives, read_file, read_ledger, recall_with, receipt_line,
+    record_summary_line, repair_file, search_filtered, sleep_maintenance, sleep_report_text,
+    split_sentences, stats_text_budget, store_record, summarise_aged, summarise_session,
+    token_counter, tokens_report, top_returned_ids, train_dict, type_counts, verify_file,
+    visible_records, Filter, GcOptions, RecallLedgerEntry, RecallOptions, Record, RecordType,
+    RememberOutcome, TruncateMode, DEFAULT_BUDGET_WARN_TOKENS, META_SESSION, META_TLDR,
+    MMR_LAMBDA_DEFAULT, SALIENCE_FLOOR, SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS,
+    ZERO_CREDIT_MIN_RECALLS,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,22 +31,28 @@ fn usage() -> &'static str {
     "usage: larp [--file <path>] <command> [args]\n\
      \n\
      commands:\n\
-     \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... [--tldr <text>] <text>\n\
+     \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... [--tldr <text>] [--session <id>] <text>\n\
+     \x20 remember --type <fact|preference|episode|correction> [same flags as append]\n\
      \x20 remember-batch <path.json>|-\n\
      \x20 list [--limit <n>] [--cursor <id>]\n\
      \x20 dump\n\
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--archive] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
      \x20 summarise-session [--tag <t>] [--since <unix-ts>]\n\
      \x20 summarise-aged\n\
      \x20 extract-preferences [--tag <t>]\n\
      \x20 sleep\n\
+     \x20 gc [--dry-run] [--keep <n>]\n\
+     \x20 forget-below [<floor>] [--dry-run]\n\
+     \x20 evict-zero-credit [--recalls <n>] [--dry-run]\n\
+     \x20 promote <id>\n\
+     \x20 end-session [<id>]\n\
      \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
      \x20 dedup [--dry-run|--apply|--compact]\n\
-     \x20 stats\n\
+     \x20 stats [--budget-warn <tokens>]\n\
      \x20 import <path.jsonl>|-\n\
      \x20 import-md [--type <fact|preference|episode|correction>] [--sentence-facts] <path.md>\n\
      \x20 export [--live]\n\
@@ -391,7 +400,9 @@ fn batch_record(item: &serde_json::Value) -> Result<(Record, u64), String> {
 
 fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
     match cmd {
-        "append" => {
+        // `remember` is the CLI spelling of `append` (#76 uses
+        // `larp remember --session <id>`); the two are identical.
+        "append" | "remember" => {
             let rtype = match flag_value(rest, "--type") {
                 Some(t) => RecordType::parse(&t).ok_or_else(|| {
                     format!(
@@ -434,6 +445,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 "--tag",
                 "--meta",
                 "--tldr",
+                "--session",
             ];
             let mut text_parts: Vec<String> = Vec::new();
             let mut j = 0;
@@ -452,6 +464,16 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let mut record = Record::new(rtype, salience, ttl, text);
             record.tags = tags;
             record.meta = meta;
+            // #76: session scoping is episodes-only. Facts,
+            // preferences and corrections are never session-scoped.
+            if let Some(session) = flag_value(rest, "--session") {
+                if rtype != RecordType::Episode {
+                    return Err(
+                        "--session only applies to episodes (facts, preferences and corrections are never session-scoped)".to_string(),
+                    );
+                }
+                record.meta.push((META_SESSION.to_string(), session));
+            }
             println!("{}", store_one(file, record, supersedes)?);
             Ok(())
         }
@@ -747,6 +769,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--full",
                     "--qa-cache",
                     "--session-start",
+                    "--archive",
                 ],
             );
             let max_tokens = preset.or(explicit_max_tokens).unwrap_or_else(|| {
@@ -760,9 +783,19 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
+            // #80: archive recall searches the archive files INSTEAD
+            // of the main file. It is BM25-only (the sidecar holds
+            // the main file's vectors), skips the QA cache (it keys
+            // on the main file), and is never logged to the ledger
+            // (the returned ids are not in the main file).
+            let archive = has_flag(rest, "--archive");
+            if archive && semantic {
+                eprintln!("archive recall is BM25-only; --semantic ignored");
+            }
+            let semantic = semantic && !archive;
             // #49: a cached answer short-circuits the ranking. A dry
             // run is a probe of the ranking, so it bypasses the cache.
-            if qa_cache && !dry_run {
+            if qa_cache && !dry_run && !archive {
                 if let Some(ids) = qa_cache_ids(file, &query, now_unix()) {
                     let mut lines: Vec<String> = vec!["(from earlier recall)".to_string()];
                     let mut spent = 0usize;
@@ -797,7 +830,11 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let records = data.records;
+            let records: Vec<Record> = if archive {
+                read_archives(file)
+            } else {
+                data.records
+            };
             let (picked, used) = if semantic && two_pass {
                 // #16: BM25 first; the semantic leg (model load +
                 // indexing) runs only when BM25 finds nothing.
@@ -854,6 +891,11 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             // before: it is what the ledger and the #4/#94 tests pin.
             // Only the displayed lines shrank in summary mode; the MCP
             // summary tally counts the shown lines instead.
+            // #80: with no archive files present, an archive
+            // recall says so instead of erroring.
+            if archive && records.is_empty() {
+                println!("no memories found");
+            }
             let receipt = receipt_line(used, max_tokens, picked.len());
             if dry_run {
                 // #99: same ranking and output, but labelled, and the
@@ -861,19 +903,21 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 println!("{receipt} (dry run — not logged)");
             } else {
                 println!("{receipt}");
-                let entry = RecallLedgerEntry {
-                    ts: now_unix(),
-                    query: query.clone(),
-                    max_tokens,
-                    tokens_used: used,
-                    records: picked.len(),
-                    types: type_counts(&picked),
-                    record_ids: picked.iter().map(|s| s.record.id).collect(),
-                    file_stat: Some(ledger_file_stat(file)),
-                };
-                if let Err(e) = append_ledger_entry(file, &entry) {
-                    // The ledger never blocks a recall.
-                    eprintln!("warning: could not write token ledger: {e}");
+                if !archive {
+                    let entry = RecallLedgerEntry {
+                        ts: now_unix(),
+                        query: query.clone(),
+                        max_tokens,
+                        tokens_used: used,
+                        records: picked.len(),
+                        types: type_counts(&picked),
+                        record_ids: picked.iter().map(|s| s.record.id).collect(),
+                        file_stat: Some(ledger_file_stat(file)),
+                    };
+                    if let Err(e) = append_ledger_entry(file, &entry) {
+                        // The ledger never blocks a recall.
+                        eprintln!("warning: could not write token ledger: {e}");
+                    }
                 }
             }
             Ok(())
@@ -919,9 +963,120 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
         "sleep" => {
             // #48: nightly maintenance — aged summarisation (#43) plus
             // dedup-apply merging (#23/#24). Safe to run repeatedly;
-            // `larp gc` (#77) will subsume it.
+            // `larp gc` (#77) subsumes it for the summarisation steps.
             let report = sleep_maintenance(file)?;
             println!("{}", sleep_report_text(&report));
+            Ok(())
+        }
+        "gc" => {
+            // #77: one command that dedups, merges, summarises,
+            // expires and compacts. --dry-run reports without
+            // changing anything; --keep N retains the N highest-value
+            // live records and archives the rest (#79). Safe to run
+            // repeatedly — a second run reports 0 changes.
+            let dry_run = has_flag(rest, "--dry-run");
+            let keep: Option<usize> = match flag_value(rest, "--keep") {
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid value for --keep: '{v}'"))?,
+                ),
+                None => None,
+            };
+            let opts = GcOptions {
+                dry_run,
+                keep,
+                ..Default::default()
+            };
+            let report = gc_maintenance(file, &opts)?;
+            if dry_run {
+                println!("gc dry run (no changes made):");
+            }
+            println!("{}", gc_report_text(&report));
+            Ok(())
+        }
+        "forget-below" => {
+            // #73: forget live records whose effective salience is
+            // below the floor (default 0.2, the #54 visibility
+            // floor), with a `.larp` backup first. The floor is the
+            // first positional argument when given.
+            let floor: f32 = match rest.iter().find(|a| !a.starts_with("--")) {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| format!("invalid floor: '{v}' (expected 0..1)"))?,
+                None => SALIENCE_FLOOR,
+            };
+            if !floor.is_finite() || !(0.0..=1.0).contains(&floor) {
+                return Err("floor must be between 0 and 1".to_string());
+            }
+            let dry_run = has_flag(rest, "--dry-run");
+            let report = forget_below(file, floor, dry_run)?;
+            match &report.backup {
+                Some(b) => println!(
+                    "forgot {} records below salience {floor}, backup {}",
+                    report.forgotten,
+                    b.display()
+                ),
+                None if dry_run => println!(
+                    "would forget {} records below salience {floor} (dry run — no changes made)",
+                    report.forgotten
+                ),
+                None => println!("forgot {} records below salience {floor}", report.forgotten),
+            }
+            Ok(())
+        }
+        "evict-zero-credit" => {
+            // #75: summarise then forget live records with zero
+            // ledger returns after at least N recorded recalls
+            // (default 50). --recalls overrides N.
+            let min_recalls: usize = parse_flag(rest, "--recalls", ZERO_CREDIT_MIN_RECALLS)?;
+            let dry_run = has_flag(rest, "--dry-run");
+            let report = evict_zero_credit(file, min_recalls, dry_run)?;
+            if dry_run {
+                println!(
+                    "would summarise {} and forget {} zero-credit records (dry run — no changes made)",
+                    report.summarised, report.forgotten
+                );
+            } else {
+                println!(
+                    "evicted {} zero-credit records ({} summarised)",
+                    report.forgotten, report.summarised
+                );
+            }
+            Ok(())
+        }
+        "promote" => {
+            // #76: remove the session scoping from one episode so
+            // `end-session` leaves it alone.
+            let Some(arg) = rest.first() else {
+                return Err("promote needs a record id".to_string());
+            };
+            let id: u64 = arg
+                .trim_start_matches('#')
+                .parse()
+                .map_err(|_| format!("invalid id: '{arg}'"))?;
+            let new_id = promote_record(file, id)?;
+            println!("promoted #{id} into #{new_id}");
+            Ok(())
+        }
+        "end-session" => {
+            // #76: forget every live unpromoted episode in the
+            // session. The id is the first positional argument, or
+            // the LARP_SESSION environment variable, or an error.
+            let session_id = match rest.first() {
+                Some(s) => s.clone(),
+                None => std::env::var("LARP_SESSION").map_err(|_| {
+                    "end-session needs a session id (pass one, or set LARP_SESSION)".to_string()
+                })?,
+            };
+            let report = end_session(file, &session_id)?;
+            if report.forgotten == 0 {
+                println!("no episodes in session {session_id}");
+            } else {
+                println!(
+                    "ended session {session_id}: forgot {} episodes",
+                    report.forgotten
+                );
+            }
             Ok(())
         }
         "tokens" => {
@@ -995,9 +1150,15 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
+            // #74: the budget-warning threshold defaults to 10,000
+            // tokens; --budget-warn overrides it.
+            let budget_warn: usize = parse_flag(rest, "--budget-warn", DEFAULT_BUDGET_WARN_TOKENS)?;
             let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
             println!("file: {}", file.display());
-            println!("{}", stats_text(&data.records, size, now_unix()));
+            println!(
+                "{}",
+                stats_text_budget(&data.records, size, now_unix(), budget_warn)
+            );
             Ok(())
         }
         "import" => {
