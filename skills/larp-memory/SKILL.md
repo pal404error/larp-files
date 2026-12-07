@@ -35,16 +35,25 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   `supersedes` (id this correction replaces — only corrections
   supersede), `tags` (project/namespace tags), `meta` (extensible
   key/value metadata). A near-duplicate of a live record is not stored
-  twice; the existing id is returned instead.
+  twice; the existing id is returned instead. Text is normalised on
+  write (trimmed, blank-line runs collapsed, trailing `...`/`!!!`
+  collapsed to one mark). Episodes expire after 30 days unless
+  `ttl_secs` is given; facts, preferences and corrections live forever
+  by default. Returns the id only (`stored #<id>`), never the text.
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
   (default 2000), `tag` (restrict to one project/namespace), `types`
   (e.g. `["preference", "correction"]`), `max_record_chars` (cut long
   memories; read the rest with `get`), `full` (return whole records
   instead of one-line summaries; default false), `semantic`
-  (optional boolean, default false). By default each line is a one-line
-  summary with the record id — call `get` with the ids you actually need
-  instead of paying for whole records up front. A repeated identical
-  recall in the same session returns the cached text, marked `(cached)`.
+  (optional boolean, default false), `dry_run` (show what would be
+  returned and its token cost without logging the spend; default
+  false). By default each line is a one-line summary with the record id
+  — call `get` with the ids you actually need instead of paying for
+  whole records up front. A record cut short shows `… [+N…]`; the
+  record line carries its `#<id>`, so `get <id>` reads the rest. Every
+  recall ends with a receipt (`tokens used: X / Y, Z records`). A
+  repeated identical recall in the same session returns the cached text,
+  marked `(cached)`.
   With `semantic: true`, recall fuses BM25 with the local vector index, so
   it finds paraphrases with no shared words ("unpaid bill" for an
   unpaid-invoice record). Use it when plain recall comes back empty or the
@@ -58,11 +67,17 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
 - `forget` — supersede a memory by id. The old record stays in the file
   for audit; it just stops being live. Forgetting a correction revives
   the record it replaced. The marker it writes is hidden from recall.
+  Returns one line (`superseded #<id>`), never the forgotten record.
 - `get` — whole memories by id (`ids`), e.g. one that recall cut short.
 - Keep each memory short (a few sentences). Put long plans in a file
   and remember the path; long memories crowd out everything else.
-- `list` — list live memories (`limit`, default 100).
+- `list` — list live memories, newest first, 20 at a time (`limit`,
+  default 20; `cursor`, the id to continue after). The last line is
+  `next cursor: <id>` or `next cursor: end`.
 - `stats` — counts, size, live vs superseded, token estimate.
+- Every recall is logged to `<file>.ledger` (timestamp, query, budget,
+  tokens used, record count, types); dry runs and cached repeats are
+  not logged. See the spend with `larp tokens` on the CLI.
 
 ## CLI equivalents
 
@@ -70,6 +85,9 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
 larp init --client claude   # create the file and write the MCP config
 larp append --type fact --salience 0.9 "the user prefers rust"
 larp recall --max-tokens 2000 rust
+larp recall --dry-run --max-tokens 2000 rust   # same output, labelled, not logged
+larp list --limit 20        # newest first; `next cursor: <id>` pages on
+larp tokens                 # recall spend, last 7 days by day/type/query
 larp index                   # build the vector index for semantic recall
 larp recall --semantic --max-tokens 2000 unpaid bill   # finds paraphrases
 larp stats        # counts, size, live vs superseded, token estimate

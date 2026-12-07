@@ -37,7 +37,7 @@
 pub mod embed;
 pub mod sidecar;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -283,8 +283,29 @@ pub const META_KIND: &str = "larp.kind";
 pub const KIND_FORGET: &str = "forget";
 /// Text that forget markers carried before they were labelled in metadata.
 pub const LEGACY_FORGET_TEXT: &str = "forgotten via mcp";
-/// Tokens budgeted for the "… [+N chars …]" marker on a capped record.
-const TRUNCATION_MARKER_TOKENS: usize = 8;
+/// Tokens budgeted for the "… [+N…]" marker on a capped record (#9).
+/// The marker is 6 chars plus the digits of N (`…`, space, `[+`, digits,
+/// `…`, `]`), so at ~4 chars per token it costs 3 tokens for any N under
+/// 1,000,000 (12 chars); a record over a million chars past the cap
+/// under-budgets by one token, which the cap itself dwarfs.
+const TRUNCATION_MARKER_TOKENS: usize = 3;
+
+/// Episodes expire 30 days after they are written unless an explicit
+/// ttl was given (#71). They are the bulkiest type and the least re-read,
+/// so they get a default TTL; facts, preferences and corrections live
+/// forever by default (ttl 0).
+pub const EPISODE_DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600;
+
+/// The ttl a fresh record gets when the caller gave none: 30 days for
+/// episodes, never for everything else. An explicit ttl (including an
+/// explicit 0, "never expires") overrides this — callers must only use
+/// it when no ttl was supplied.
+pub fn default_ttl(rtype: RecordType) -> i64 {
+    match rtype {
+        RecordType::Episode => EPISODE_DEFAULT_TTL_SECS,
+        _ => 0,
+    }
+}
 
 /// The correction a `forget` appends: supersedes `id`, labelled as a forget
 /// marker, salience 0 so that even older larp versions (which do not hide
@@ -299,21 +320,61 @@ pub fn forget_marker(id: u64) -> Record {
 
 /// Record text for display, escaped (see [`escape_display`]) and, when
 /// `max_chars` is set and the text is longer, cut at a character boundary
-/// with a marker that says how much was left out and how to read it all.
+/// with a short marker saying how much was left out (`… [+N…]`, #9).
+/// The marker carries no id and no instruction: the record line already
+/// carries `#<id>`, and the skill doc says once to read the rest with
+/// `larp get <id>`.
 pub fn display_text(r: &Record, max_chars: Option<usize>) -> String {
     let n = r.text.chars().count();
     match max_chars {
         Some(cap) if n > cap => {
             let head: String = r.text.chars().take(cap).collect();
-            format!(
-                "{}… [+{} chars; full text: larp get {}]",
-                escape_display(head.trim_end()),
-                n - cap,
-                r.id
-            )
+            format!("{}… [+{}…]", escape_display(head.trim_end()), n - cap)
         }
         _ => escape_display(&r.text),
     }
+}
+
+/// Clean text at write time (#35), applied in the append path so both
+/// the CLI and the MCP `remember` store the same canonical form:
+///
+/// - leading/trailing whitespace trimmed;
+/// - runs of blank lines collapsed to a single blank line (each line's
+///   trailing whitespace trimmed; leading indentation kept);
+/// - a trailing run of two or more of `.` `!` `?` collapsed to its last
+///   character (`wow!!!` -> `wow!`, `hmm...` -> `hmm.`).
+///
+/// A single trailing `.` / `!` / `?` is untouched, and so is punctuation
+/// anywhere but the end. Normalising also helps dedup: a messy
+/// re-remember of the same text now matches the stored one.
+pub fn normalise_text(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_blank = false;
+    for line in trimmed.lines() {
+        let line = line.trim_end();
+        let blank = line.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        prev_blank = blank;
+    }
+    // Collapse a trailing run of . ! ? to its last character.
+    let bytes = out.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && matches!(bytes[i - 1], b'.' | b'!' | b'?') {
+        i -= 1;
+    }
+    if bytes.len() - i >= 2 {
+        let last = bytes[bytes.len() - 1];
+        out.truncate(i);
+        out.push(last as char);
+    }
+    out
 }
 
 /// One-line summary of a record's text, for recall that returns summaries
@@ -885,10 +946,13 @@ fn write_file_inner(path: &Path, records: &[Record]) -> Result<(), String> {
 /// first, so the new record is reachable and ids never repeat.
 /// Rejects non-finite salience and blank text: both used to corrupt
 /// later reads (NaN salience crashed recall's sort).
-pub fn append_record(path: &Path, record: Record) -> Result<u64, String> {
+/// The text is normalised first (see [`normalise_text`]), so both the
+/// CLI and MCP store the same canonical form.
+pub fn append_record(path: &Path, mut record: Record) -> Result<u64, String> {
     if !record.salience.is_finite() {
         return Err("salience must be finite (not NaN or infinite)".to_string());
     }
+    record.text = normalise_text(&record.text);
     if record.text.trim().is_empty() {
         return Err("append needs text".to_string());
     }
@@ -1659,6 +1723,156 @@ pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
     )
 }
 
+/// The receipt every recall response ends with (#94): tokens actually
+/// spent, the budget, and how many records were returned. The words
+/// `tokens used:` are kept so old assertions still match.
+pub fn receipt_line(used: usize, max_tokens: usize, n: usize) -> String {
+    format!("tokens used: {used} / {max_tokens}, {n} records")
+}
+
+/// How many of the picked records are of each type, for the ledger.
+pub fn type_counts(picked: &[Scored]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for s in picked {
+        *counts.entry(s.record.rtype.name().to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
+// ---------- Token ledger (#91) ----------
+
+/// One recall's spend, as one JSONL line in `<file>.ledger` next to the
+/// memory file. Append-only; a recall that cannot write its entry still
+/// succeeds (callers log the failure to stderr and carry on).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallLedgerEntry {
+    /// Unix timestamp of the recall.
+    pub ts: i64,
+    pub query: String,
+    pub max_tokens: usize,
+    pub tokens_used: usize,
+    pub records: usize,
+    /// Records returned, by type name (empty when none were returned).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, usize>,
+}
+
+/// Sibling ledger path for a data file: `memory.larp` -> `memory.larp.ledger`.
+pub fn ledger_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".ledger");
+    PathBuf::from(s)
+}
+
+/// Append one entry to the ledger (creating it when missing). Best-effort:
+/// on failure the caller logs to stderr and the recall still succeeds.
+pub fn append_ledger_entry(path: &Path, entry: &RecallLedgerEntry) -> Result<(), String> {
+    let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger_path(path))
+        .map_err(|e| e.to_string())?;
+    f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(b"\n").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Read the ledger, skipping lines that do not parse (a hand-edited or
+/// half-written line must not break `larp tokens`). A missing ledger
+/// reads as empty.
+pub fn read_ledger(path: &Path) -> Vec<RecallLedgerEntry> {
+    match std::fs::read_to_string(ledger_path(path)) {
+        Ok(text) => text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l.trim()).ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Civil date (UTC) for a unix timestamp: (year, month, day).
+/// Howard Hinnant's civil-from-days algorithm, std-only.
+fn civil_from_unix(ts: i64) -> (i64, u32, u32) {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The `larp tokens` report: the last `days` days grouped by day (newest
+/// first, only days with recalls), then totals, a by-type breakdown and
+/// the top 5 queries by tokens. `now` is the current unix time, so the
+/// window is testable.
+pub fn tokens_report(entries: &[RecallLedgerEntry], days: u32, now: i64) -> String {
+    let window_start = now - i64::from(days) * 86_400;
+    let in_window: Vec<&RecallLedgerEntry> = entries
+        .iter()
+        .filter(|e| e.ts >= window_start && e.ts <= now)
+        .collect();
+    if in_window.is_empty() {
+        return format!("no recall data in the last {days} days");
+    }
+    let mut by_day: BTreeMap<(i64, u32, u32), (usize, usize, usize)> = BTreeMap::new();
+    let mut total_recalls = 0usize;
+    let mut total_tokens = 0usize;
+    let mut total_records = 0usize;
+    let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_query: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for e in &in_window {
+        let day = civil_from_unix(e.ts);
+        let slot = by_day.entry(day).or_default();
+        slot.0 += 1;
+        slot.1 += e.tokens_used;
+        slot.2 += e.records;
+        total_recalls += 1;
+        total_tokens += e.tokens_used;
+        total_records += e.records;
+        for (t, n) in &e.types {
+            *by_type.entry(t.clone()).or_insert(0) += n;
+        }
+        let q = by_query.entry(e.query.clone()).or_default();
+        q.0 += 1;
+        q.1 += e.tokens_used;
+    }
+    let mut out = format!("tokens: last {days} days\n");
+    // BTreeMap iterates in key order; newest day first is its reverse.
+    for ((y, m, d), (recalls, tokens, records)) in by_day.iter().rev() {
+        out.push_str(&format!(
+            "{y:04}-{m:02}-{d:02}: {recalls} recalls, {tokens} tokens, {records} records\n"
+        ));
+    }
+    out.push_str(&format!(
+        "total: {total_recalls} recalls, {total_tokens} tokens, {total_records} records\n"
+    ));
+    if !by_type.is_empty() {
+        let parts: Vec<String> = by_type.iter().map(|(t, n)| format!("{t}={n}")).collect();
+        out.push_str(&format!("by type: {}\n", parts.join(", ")));
+    }
+    let mut queries: Vec<(&String, &(usize, usize))> = by_query.iter().collect();
+    queries.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
+    let mut query_parts: Vec<String> = Vec::new();
+    for (q, (recalls, tokens)) in queries.iter().take(5) {
+        let shown: String = q.chars().take(40).collect();
+        let shown = if shown.is_empty() {
+            "(empty query)".to_string()
+        } else {
+            shown
+        };
+        query_parts.push(format!("\"{shown}\": {recalls} recalls, {tokens} tokens"));
+    }
+    if !query_parts.is_empty() {
+        out.push_str(&format!("by query: {}\n", query_parts.join("; ")));
+    }
+    out.trim_end().to_string()
+}
+
 /// Make stored text safe to print on one line for a human or an agent.
 ///
 /// Memory text and tags are untrusted data: they may come from a hostile
@@ -2103,6 +2317,99 @@ mod tests {
         // Control characters are escaped, never raw newlines in the line.
         assert_eq!(summary_line("a\tb"), "a\\tb");
         assert_eq!(summary_line(""), "");
+    }
+
+    #[test]
+    fn normalise_text_trims_collapses_and_dedups_punctuation() {
+        // #35: trim, collapse blank-line runs, collapse trailing
+        // punctuation runs.
+        assert_eq!(normalise_text("  hello world  "), "hello world");
+        assert_eq!(normalise_text("a\n\n\n\nb"), "a\n\nb");
+        assert_eq!(normalise_text("a\n\nb"), "a\n\nb");
+        assert_eq!(normalise_text("wow!!!"), "wow!");
+        assert_eq!(normalise_text("hmm..."), "hmm.");
+        assert_eq!(normalise_text("really?!?!"), "really!");
+        // A single trailing mark is untouched, as is mid-text punctuation.
+        assert_eq!(normalise_text("wow!"), "wow!");
+        assert_eq!(normalise_text("wait... what?"), "wait... what?");
+        // Trailing whitespace per line goes; leading indentation stays.
+        assert_eq!(
+            normalise_text("  code\n    indented  \n"),
+            "code\n    indented"
+        );
+        assert_eq!(normalise_text("   \n\n  "), "");
+    }
+
+    #[test]
+    fn cap_marker_is_short_and_budgeted_at_three_tokens() {
+        // #9: "… [+N…]" replaces the old "~10 token" marker; the record
+        // line still carries #<id>, so `get` stays discoverable.
+        let mut r = Record::new(RecordType::Fact, 0.5, 0, "x".repeat(4000));
+        r.id = 7;
+        assert_eq!(
+            display_text(&r, Some(200)),
+            format!("{}… [+3800…]", "x".repeat(200))
+        );
+        assert_eq!(TRUNCATION_MARKER_TOKENS, 3);
+        // Budget: 200 chars = 50 tokens + 1 + 3 marker tokens.
+        assert_eq!(r.est_tokens_capped(Some(200)), 54);
+        assert_eq!(r.est_tokens_capped(None), 1001);
+    }
+
+    #[test]
+    fn tokens_report_groups_by_day_type_and_query() {
+        // #91: last-7-days report, newest day first, top queries by tokens.
+        let entries = vec![
+            RecallLedgerEntry {
+                ts: 1_700_000_000,
+                query: "rust".to_string(),
+                max_tokens: 2000,
+                tokens_used: 100,
+                records: 2,
+                types: BTreeMap::from([("fact".to_string(), 2)]),
+            },
+            RecallLedgerEntry {
+                ts: 1_700_000_000 + 86_400,
+                query: "rust".to_string(),
+                max_tokens: 2000,
+                tokens_used: 50,
+                records: 1,
+                types: BTreeMap::from([("episode".to_string(), 1)]),
+            },
+            RecallLedgerEntry {
+                ts: 1_700_000_000 - 10 * 86_400,
+                query: "old".to_string(),
+                max_tokens: 2000,
+                tokens_used: 999,
+                records: 9,
+                types: BTreeMap::new(),
+            },
+        ];
+        let now = 1_700_000_000 + 86_400;
+        let report = tokens_report(&entries, 7, now);
+        // 2023-11-14 and 2023-11-15 (UTC); the 10-day-old entry is out.
+        assert!(
+            report.contains("2023-11-15: 1 recalls, 50 tokens, 1 records"),
+            "{report}"
+        );
+        assert!(
+            report.contains("2023-11-14: 1 recalls, 100 tokens, 2 records"),
+            "{report}"
+        );
+        assert!(!report.contains("999"), "{report}");
+        assert!(
+            report.contains("total: 2 recalls, 150 tokens, 3 records"),
+            "{report}"
+        );
+        assert!(report.contains("by type: episode=1, fact=2"), "{report}");
+        assert!(
+            report.contains("by query: \"rust\": 2 recalls, 150 tokens"),
+            "{report}"
+        );
+        assert_eq!(
+            tokens_report(&entries, 7, 1_700_000_000 - 20 * 86_400),
+            "no recall data in the last 7 days"
+        );
     }
 
     #[test]

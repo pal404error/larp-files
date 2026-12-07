@@ -17,6 +17,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   returns the cached text (marked `(cached)`); `remember` and `forget` invalidate it,
   and the cache key includes the file's stat, so another writer's change is a miss,
   not a stale hit. Bounded at 64 entries.
+- **Shorter cap marker (#9):** a capped record now shows `… [+N…]` (3 tokens
+  budgeted) instead of `… [+N chars; full text: larp get <id>]`; the record line
+  already carries `#<id>`, and the skill doc says once to read the rest with
+  `larp get <id>`.
+- **Strip and normalise text on remember (#35):** leading/trailing whitespace is
+  trimmed, runs of blank lines collapse to one, and a trailing run of `.` `!` `?`
+  collapses to its last character. Applied in the append path, so the CLI and MCP
+  store the same form, and a messy re-remember is caught as a duplicate.
+- **MCP list pagination (#56):** `list` returns 20 at a time (default was 100) with
+  a `cursor` argument (the id to continue after; newest first) and a trailing
+  `next cursor: <id>` / `next cursor: end` line. `larp list` has the same
+  `--limit` / `--cursor` flags and is now newest-first too.
+- **`remember` and `forget` return the id only (#58, #59):** verified, not changed —
+  MCP `remember` returns `stored #<id>`, MCP `forget` and CLI `forget` return
+  `superseded #<id>`, CLI append returns `appended #<id>`; none echo the text.
+- **Episodes expire after 30 days by default (#71):** a fresh episode gets
+  `ttl_secs = 2592000` when no explicit ttl is given (CLI `--ttl` or MCP
+  `ttl_secs` override, including an explicit 0 for "never"); facts, preferences
+  and corrections are unaffected. Recall-extension ("unless recalled") is not
+  implemented: it would need the file mutated on read, which breaks recall's
+  read-only nature.
+- **Token ledger (#91):** every recall appends one JSONL entry to
+  `<file>.ledger` (timestamp, query, max tokens, tokens used, record count,
+  record types) from both the CLI and the MCP server; dry runs and cached
+  repeats are not logged. `larp tokens [--days <n>|--week]` reports the last
+  7 days grouped by day, with totals and by-type / by-query breakdowns. A
+  failed ledger write is logged to stderr and never fails the recall.
+- **Recall receipt (#94):** every recall response ends with
+  `tokens used: <used> / <max_tokens>, <n> records`, on the CLI and in MCP
+  recall (summary and full, including the semantic fallbacks), even when
+  nothing matches (`tokens used: 0 / <max_tokens>, 0 records`).
+- **Dry-run recall (#99):** `larp recall --dry-run` and MCP `recall` with
+  `dry_run: true` show the same ranking and output as a real recall, labelled
+  `(dry run — not logged)`, without writing a ledger entry and without
+  touching the recall cache.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.

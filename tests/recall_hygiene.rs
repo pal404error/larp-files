@@ -7,7 +7,7 @@ use larp_memory::{
     MAX_TOTAL_DECODED_BYTES,
 };
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn tmpfile(name: &str) -> PathBuf {
@@ -193,10 +193,9 @@ fn long_record_is_capped_instead_of_filling_the_budget() {
     assert!(used < 100, "used {used}");
     let shown = display_text(picked[0].record, Some(200));
     assert!(shown.starts_with(&"x".repeat(200)));
-    assert!(
-        shown.ends_with("… [+3800 chars; full text: larp get 1]"),
-        "{shown}"
-    );
+    // #9: the short marker "… [+N…]"; the id lives on the record line.
+    assert!(shown.ends_with("… [+3800…]"), "{shown}");
+    assert!(!shown.contains("larp get"), "{shown}");
     // Short text is untouched by the cap.
     assert_eq!(display_text(picked[1].record, Some(200)), "short one");
     let _ = std::fs::remove_file(&f);
@@ -216,7 +215,10 @@ fn cli_get_forget_type_and_cap() {
     );
     let (ok, out) = cli(&f, &["recall", "--max-record-chars", "20"]);
     assert!(ok, "{out}");
-    assert!(out.contains("full text: larp get 2]"), "{out}");
+    // #9: short cap marker; the record line still carries #2, so `get 2`
+    // below reads the rest.
+    assert!(out.contains("… [+285…]"), "{out}");
+    assert!(out.contains("#2 [episode]"), "{out}");
     let (ok, out) = cli(&f, &["get", "2"]);
     assert!(ok && out.contains(&"y".repeat(300)), "{out}");
     let (ok, out) = cli(&f, &["forget", "#2"]);
@@ -266,11 +268,7 @@ fn mcp_forget_get_types_and_cap() {
         "{}",
         out[5]
     );
-    assert!(
-        out[6].contains("[+450 chars; full text: larp get 2]"),
-        "{}",
-        out[6]
-    );
+    assert!(out[6].contains("… [+450…]"), "{}", out[6]);
     assert!(out[7].contains(&long), "{}", out[7]);
     assert!(
         out[7].contains("to be forgotten (superseded or expired)"),
@@ -280,6 +278,324 @@ fn mcp_forget_get_types_and_cap() {
     assert!(out[7].contains("#9 not found"), "{}", out[7]);
     assert!(out[9].contains("invalid types"), "{}", out[9]);
     let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn remember_normalises_text_and_dedups_messy_repeats() {
+    // #35: messy text is stored clean, and a messy re-remember is caught
+    // as a duplicate.
+    let f = tmpfile("norm");
+    let messy = "  hello world!!!\n\n\n\nsecond line...  ";
+    append_record(&f, rec(RecordType::Fact, messy, 0.5)).unwrap();
+    let data = read_file(&f).unwrap();
+    assert_eq!(data.records[0].text, "hello world!!!\n\nsecond line.");
+    // Same words, messier: CLI append reports the existing id, no new record.
+    let (ok, out) = cli(
+        &f,
+        &[
+            "append",
+            "--type",
+            "fact",
+            "  hello   world!!!\n\nsecond line.  ",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("already stored #1"), "{out}");
+    // And via MCP remember with different whitespace/punctuation/case.
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"remember","arguments":{"text":"  HELLO world...\n\nsecond LINE!!  ","type":"fact"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(out[0].contains("already stored as #1"), "{}", out[0]);
+    let data = read_file(&f).unwrap();
+    assert_eq!(data.records.len(), 1);
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn remember_and_forget_return_id_only() {
+    // #58/#59: verified already-done — neither surface echoes the text.
+    let f = tmpfile("idonly");
+    let (ok, out) = cli(
+        &f,
+        &["append", "--type", "fact", "zebra quokka unique text"],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out.trim(), "appended #1");
+    assert!(!out.contains("zebra"), "{out}");
+    let (ok, out) = cli(&f, &["forget", "#1"]);
+    assert!(ok, "{out}");
+    assert_eq!(out.trim(), "superseded #1");
+    assert!(!out.contains("zebra"), "{out}");
+    // Same over MCP. (The CLI forget above wrote a marker as #2, so the
+    // MCP remember is #3.)
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"remember","arguments":{"text":"mango falcon unique text","type":"fact"}}"#,
+            r#"{"name":"forget","arguments":{"id":3}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[0], "stored #3");
+    assert_eq!(out[1], "superseded #3");
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn list_paginates_with_cursor_mcp_and_cli() {
+    // #56: 25 records, page 1 is 20 + a cursor, page 2 is the rest.
+    let f = tmpfile("pages");
+    for i in 1..=25 {
+        append_record(
+            &f,
+            rec(RecordType::Fact, &format!("memory number {i}"), 0.5),
+        )
+        .unwrap();
+    }
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"list","arguments":{}}"#,
+            r#"{"name":"list","arguments":{"cursor":6}}"#,
+            r#"{"name":"list","arguments":{"limit":2}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    let ids = |o: &str| -> Vec<u64> {
+        o.lines()
+            .filter_map(|l| {
+                l.strip_prefix('#')
+                    .and_then(|s| s.split(' ').next())
+                    .and_then(|s| s.parse().ok())
+            })
+            .collect()
+    };
+    let page1 = ids(&out[0]);
+    let page2 = ids(&out[1]);
+    let page_small = ids(&out[2]);
+    assert_eq!(page1, (6..=25).rev().collect::<Vec<u64>>(), "{}", out[0]);
+    assert!(out[0].ends_with("next cursor: 6"), "{}", out[0]);
+    assert_eq!(page2, vec![5, 4, 3, 2, 1], "{}", out[1]);
+    assert!(out[1].ends_with("next cursor: end"), "{}", out[1]);
+    assert_eq!(page_small, vec![25, 24], "{}", out[2]);
+    assert!(out[2].ends_with("next cursor: 24"), "{}", out[2]);
+    // No overlap, no gaps across the two default pages.
+    let mut all = page1.clone();
+    all.extend(page2.iter());
+    all.sort_unstable();
+    assert_eq!(all, (1..=25).collect::<Vec<u64>>());
+    // Same over the CLI.
+    let (ok, out) = cli(&f, &["list"]);
+    assert!(ok, "{out}");
+    assert_eq!(ids(&out), (6..=25).rev().collect::<Vec<u64>>(), "{out}");
+    assert!(out.contains("next cursor: 6"), "{out}");
+    let (ok, out) = cli(&f, &["list", "--cursor", "6"]);
+    assert!(ok, "{out}");
+    assert_eq!(ids(&out), vec![5, 4, 3, 2, 1], "{out}");
+    assert!(out.contains("next cursor: end"), "{out}");
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn episode_ttl_defaults_to_30_days() {
+    // #71: fresh episodes get a 30-day ttl unless an explicit ttl is
+    // given; facts and preferences are unaffected.
+    let f = tmpfile("ttl");
+    let (ok, _) = cli(&f, &["append", "--type", "episode", "episode one"]);
+    assert!(ok);
+    let (ok, _) = cli(
+        &f,
+        &[
+            "append",
+            "--type",
+            "episode",
+            "--ttl",
+            "3600",
+            "episode two",
+        ],
+    );
+    assert!(ok);
+    let (ok, _) = cli(&f, &["append", "--type", "fact", "plain fact"]);
+    assert!(ok);
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"remember","arguments":{"text":"episode three","type":"episode"}}"#,
+            r#"{"name":"remember","arguments":{"text":"episode four","type":"episode","ttl_secs":60}}"#,
+            r#"{"name":"remember","arguments":{"text":"a preference","type":"preference"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    let (ok, out) = cli(&f, &["export"]);
+    assert!(ok, "{out}");
+    let mut ttls: Vec<(u64, String, i64)> = Vec::new();
+    for line in out.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        ttls.push((
+            v["id"].as_u64().unwrap(),
+            v["type"].as_str().unwrap().to_string(),
+            v["ttl_secs"].as_i64().unwrap(),
+        ));
+    }
+    assert_eq!(
+        ttls,
+        vec![
+            (1, "episode".into(), 30 * 24 * 3600),
+            (2, "episode".into(), 3600),
+            (3, "fact".into(), 0),
+            (4, "episode".into(), 30 * 24 * 3600),
+            (5, "episode".into(), 60),
+            (6, "preference".into(), 0),
+        ],
+        "{ttls:?}"
+    );
+    let _ = std::fs::remove_file(&f);
+}
+
+fn ledger_file(f: &Path) -> PathBuf {
+    let mut s = f.to_path_buf().into_os_string();
+    s.push(".ledger");
+    PathBuf::from(s)
+}
+
+fn ledger_entries(f: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(ledger_file(f)).unwrap_or_default();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn cli_recall_writes_ledger_and_tokens_reports_it() {
+    // #91: a CLI recall appends one ledger entry; `larp tokens` reports it.
+    let f = tmpfile("ledger");
+    let ledger = ledger_file(&f);
+    let _ = std::fs::remove_file(&ledger);
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust is the systems language", 0.9),
+    )
+    .unwrap();
+    append_record(&f, rec(RecordType::Fact, "prefers tea over coffee", 0.5)).unwrap();
+    let (ok, out) = cli(&f, &["recall", "rust"]);
+    assert!(ok, "{out}");
+    let entries = ledger_entries(&f);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["query"], "rust");
+    assert_eq!(entries[0]["records"], 1);
+    assert!(entries[0]["tokens_used"].as_u64().unwrap() > 0);
+    assert_eq!(entries[0]["types"]["fact"], 1);
+    assert!(entries[0]["max_tokens"].as_u64().unwrap() == 2000);
+    let (ok, out) = cli(&f, &["tokens"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("total: 1 recalls"), "{out}");
+    assert!(out.contains("by type: fact=1"), "{out}");
+    assert!(out.contains("by query: \"rust\": 1 recalls"), "{out}");
+    let (ok, out) = cli(&f, &["tokens", "--days", "30"]);
+    assert!(ok && out.contains("last 30 days"), "{out}");
+    let (ok, out) = cli(&f, &["tokens", "--week"]);
+    assert!(ok && out.contains("last 7 days"), "{out}");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(&ledger);
+}
+
+#[test]
+fn recall_receipt_includes_record_count() {
+    // #94: the receipt ends with ", N records" on CLI and MCP recall,
+    // including the summary-mode tally and the empty case.
+    let f = tmpfile("receipt");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust is the systems language", 0.9),
+    )
+    .unwrap();
+    append_record(&f, rec(RecordType::Fact, "rust macros are powerful", 0.5)).unwrap();
+    let (ok, out) = cli(&f, &["recall", "rust"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.lines().last().unwrap().starts_with("tokens used: "),
+        "{out}"
+    );
+    assert!(out.contains(", 2 records"), "{out}");
+    let (ok, out) = cli(&f, &["recall", "nothing matches this"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("tokens used: 0 / 2000, 0 records"), "{out}");
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust","full":true}}"#,
+            r#"{"name":"recall","arguments":{"query":"nothing matches this"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert!(out[0].contains(", 2 records"), "{}", out[0]);
+    assert!(out[1].contains(", 2 records"), "{}", out[1]);
+    assert!(
+        out[2].contains("tokens used: 0 / 2000, 0 records"),
+        "{}",
+        out[2]
+    );
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn dry_run_recall_matches_real_and_writes_no_ledger() {
+    // #99: dry-run output matches the real recall (minus the label) and
+    // writes no ledger entry, on both the CLI and MCP.
+    let f = tmpfile("dryrun");
+    let ledger = ledger_file(&f);
+    let _ = std::fs::remove_file(&ledger);
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust is the systems language", 0.9),
+    )
+    .unwrap();
+    append_record(&f, rec(RecordType::Fact, "prefers tea over coffee", 0.5)).unwrap();
+    let (ok, dry) = cli(&f, &["recall", "--dry-run", "rust"]);
+    assert!(ok, "{dry}");
+    assert!(dry.contains("(dry run — not logged)"), "{dry}");
+    assert!(!ledger.exists(), "dry run must not create the ledger");
+    let (ok, real) = cli(&f, &["recall", "rust"]);
+    assert!(ok, "{real}");
+    assert!(!real.contains("dry run"), "{real}");
+    let dry_lines: Vec<&str> = dry.lines().collect();
+    let real_lines: Vec<&str> = real.lines().collect();
+    // Same record lines; only the receipt line differs (the label).
+    assert_eq!(
+        &dry_lines[..dry_lines.len() - 1],
+        &real_lines[..real_lines.len() - 1]
+    );
+    assert_eq!(ledger_entries(&f).len(), 1);
+    // MCP: dry_run:true likewise, then the real recall logs once.
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"recall","arguments":{"query":"tea","dry_run":true}}"#,
+            r#"{"name":"recall","arguments":{"query":"tea"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(out[0].contains("(dry run — not logged)"), "{}", out[0]);
+    assert!(out[0].contains("prefers tea over coffee"), "{}", out[0]);
+    assert!(!out[1].contains("dry run"), "{}", out[1]);
+    let dry_body: Vec<&str> = out[0].lines().collect();
+    let real_body: Vec<&str> = out[1].lines().collect();
+    assert_eq!(
+        &dry_body[..dry_body.len() - 1],
+        &real_body[..real_body.len() - 1]
+    );
+    let entries = ledger_entries(&f);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["query"], "rust");
+    assert_eq!(entries[1]["query"], "tea");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(&ledger);
 }
 
 #[test]
@@ -380,9 +696,10 @@ fn mcp_recall_summaries_by_default_and_full() {
     // full=true: the whole record, both markers.
     assert!(out[3].contains("TAILMARKER-ONE"), "{}", out[3]);
     assert!(out[3].contains("SECOND-LINE-MARKER"), "{}", out[3]);
-    // full=true with a cap: the cap marker, as before.
-    assert!(out[4].contains("[+"), "{}", out[4]);
-    assert!(out[4].contains("full text: larp get 1"), "{}", out[4]);
+    // full=true with a cap: the short cap marker, as before; the id is
+    // on the record line, so `get` still finds the rest.
+    assert!(out[4].contains("… [+"), "{}", out[4]);
+    assert!(out[4].contains("#1 [fact]"), "{}", out[4]);
     // A non-boolean `full` is an error, not a silent default.
     assert!(out[5].contains("invalid full"), "{}", out[5]);
     // get returns the whole record regardless.

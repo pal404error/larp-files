@@ -7,10 +7,12 @@ mod mcp;
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
 use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
 use larp_memory::{
-    append_record, compact, create_file, display_tags, display_text, dump_markdown, export_jsonl,
-    find_duplicate, forget_marker, hybrid_search_filtered, import_jsonl, live_records, now_unix,
-    parse_markdown, read_file, recall_with, repair_file, search_filtered, stats_text, verify_file,
-    Filter, RecallOptions, Record, RecordType,
+    append_ledger_entry, append_record, compact, create_file, default_ttl, display_tags,
+    display_text, dump_markdown, export_jsonl, find_duplicate, forget_marker,
+    hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown, read_file,
+    read_ledger, recall_with, receipt_line, repair_file, search_filtered, stats_text,
+    tokens_report, type_counts, verify_file, visible_records, Filter, RecallLedgerEntry,
+    RecallOptions, Record, RecordType,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,12 +22,13 @@ fn usage() -> &'static str {
      \n\
      commands:\n\
      \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... <text>\n\
-     \x20 list\n\
+     \x20 list [--limit <n>] [--cursor <id>]\n\
      \x20 dump\n\
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--semantic] [--max-tokens <n>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [query]\n\
+     \x20 recall [--semantic] [--dry-run] [--max-tokens <n>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [query]\n\
+     \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
      \x20 stats\n\
      \x20 import <path.jsonl>|-\n\
@@ -228,7 +231,14 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             if !salience.is_finite() {
                 return Err("salience must be finite (not NaN or infinite)".to_string());
             }
-            let ttl: i64 = parse_flag(rest, "--ttl", 0)?;
+            // No --ttl given: episodes expire after 30 days by default
+            // (#71); an explicit --ttl (including 0, "never") overrides.
+            let ttl: i64 = match flag_value(rest, "--ttl") {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| format!("invalid value for --ttl: '{v}'")),
+                None => Ok(default_ttl(rtype)),
+            }?;
             let supersedes: u64 = parse_flag(rest, "--supersedes", 0)?;
             let tags = flag_values(rest, "--tag");
             let mut meta = Vec::new();
@@ -278,19 +288,46 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             println!("appended #{id}");
             Ok(())
         }
-        "list" | "dump" => {
+        "list" => {
+            // #56: paginated, newest first (same as the MCP list tool).
+            // --limit defaults to 20; --cursor <id> continues after that
+            // id (records with a smaller id). The trailing line is the
+            // next cursor, or `end` when the page was the last one.
+            let limit: usize = parse_flag(rest, "--limit", 20)?;
+            let limit = if limit == 0 { 20 } else { limit };
+            let cursor: u64 = parse_flag(rest, "--cursor", 0)?;
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
-            let records = data.records;
-            if cmd == "dump" {
-                print!("{}", dump_markdown(&records));
-            } else {
-                for r in &records {
-                    println!("{}", record_line(r, None));
-                }
+            let mut live = visible_records(&data.records, now_unix());
+            live.sort_by_key(|r| std::cmp::Reverse(r.id));
+            let page: Vec<&&Record> = live
+                .iter()
+                .filter(|r| cursor == 0 || r.id < cursor)
+                .take(limit + 1)
+                .collect();
+            if page.is_empty() {
+                println!("no memories found");
+                return Ok(());
             }
+            let has_more = page.len() > limit;
+            for r in page.iter().take(limit) {
+                println!("{}", record_line(r, None));
+            }
+            if has_more {
+                println!("next cursor: {}", page[limit - 1].id);
+            } else {
+                println!("next cursor: end");
+            }
+            Ok(())
+        }
+        "dump" => {
+            let data = read_file(file)?;
+            if data.torn {
+                eprintln!("warning: ignored a torn/corrupt tail");
+            }
+            print!("{}", dump_markdown(&data.records));
             Ok(())
         }
         "get" => {
@@ -386,10 +423,11 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 max_record_chars,
             };
             let semantic = has_flag(rest, "--semantic");
+            let dry_run = has_flag(rest, "--dry-run");
             let query = query_words(
                 rest,
                 &["--max-tokens", "--tag", "--type", "--max-record-chars"],
-                &["--semantic"],
+                &["--semantic", "--dry-run"],
             );
             let data = read_file(file)?;
             if data.torn {
@@ -414,7 +452,36 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     record_line_capped(s.record, Some(s.score), opts.max_record_chars)
                 );
             }
-            println!("tokens used: {used} / {max_tokens}");
+            // #94: every recall ends with a receipt — tokens spent, the
+            // budget, and how many records came back.
+            let receipt = receipt_line(used, max_tokens, picked.len());
+            if dry_run {
+                // #99: same ranking and output, but labelled, and the
+                // spend is not logged (#91).
+                println!("{receipt} (dry run — not logged)");
+            } else {
+                println!("{receipt}");
+                let entry = RecallLedgerEntry {
+                    ts: now_unix(),
+                    query: query.clone(),
+                    max_tokens,
+                    tokens_used: used,
+                    records: picked.len(),
+                    types: type_counts(&picked),
+                };
+                if let Err(e) = append_ledger_entry(file, &entry) {
+                    // The ledger never blocks a recall.
+                    eprintln!("warning: could not write token ledger: {e}");
+                }
+            }
+            Ok(())
+        }
+        "tokens" => {
+            // #91: recall spend from the ledger. --week is the default
+            // 7-day window; --days <n> overrides it.
+            let days: u32 = parse_flag(rest, "--days", 7)?;
+            let entries = read_ledger(file);
+            println!("{}", tokens_report(&entries, days, now_unix()));
             Ok(())
         }
         "compact" => {
