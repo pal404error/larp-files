@@ -5055,6 +5055,636 @@ pub fn tokens_report(entries: &[RecallLedgerEntry], days: u32, now: i64) -> Stri
     out.trim_end().to_string()
 }
 
+// ---------- Per-record cost accounting (#92) ----------
+
+/// One record's lifetime recall cost (#92): how many times the ledger
+/// says it was returned, what one return costs now, and the product.
+/// `cost_per_recall` is [`record_recall_tokens`] on the record's
+/// CURRENT text (exact when the bundled tokenizer is available, else
+/// the chars/4 estimate) — an approximation in two ways: the text
+/// may have changed since the recall, and a recall budgets the SHOWN
+/// (possibly capped or chunked) text, not the full text. A record the
+/// ledger returned but the file no longer holds has cost 0: its
+/// returns are counted, its price is unknowable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordCost {
+    pub id: u64,
+    pub returns: usize,
+    pub cost_per_recall: usize,
+    pub lifetime_tokens: usize,
+}
+
+/// Per-record lifetime recall costs (#92), most expensive first.
+/// Every record in `records` appears (a never-returned record costs
+/// 0), plus any id the ledger returned that the file no longer holds
+/// (returns counted, cost 0). Ties break by more returns, then lowest
+/// id, so the order is deterministic.
+pub fn record_costs(entries: &[RecallLedgerEntry], records: &[Record]) -> Vec<RecordCost> {
+    let mut returns: BTreeMap<u64, usize> = BTreeMap::new();
+    for e in entries {
+        for id in &e.record_ids {
+            *returns.entry(*id).or_insert(0) += 1;
+        }
+    }
+    let mut costs: Vec<RecordCost> = Vec::new();
+    for r in records {
+        let n = returns.get(&r.id).copied().unwrap_or(0);
+        let per = record_recall_tokens(r);
+        costs.push(RecordCost {
+            id: r.id,
+            returns: n,
+            cost_per_recall: per,
+            lifetime_tokens: n * per,
+        });
+    }
+    for (id, n) in &returns {
+        if !records.iter().any(|r| r.id == *id) {
+            costs.push(RecordCost {
+                id: *id,
+                returns: *n,
+                cost_per_recall: 0,
+                lifetime_tokens: 0,
+            });
+        }
+    }
+    costs.sort_by(|a, b| {
+        b.lifetime_tokens
+            .cmp(&a.lifetime_tokens)
+            .then(b.returns.cmp(&a.returns))
+            .then(a.id.cmp(&b.id))
+    });
+    costs
+}
+
+/// The "most expensive records" section of `larp tokens` (#92): the
+/// top 10 by lifetime tokens. Empty when nothing was ever returned
+/// (so `larp tokens` on a fresh file prints nothing extra).
+pub fn expensive_records_report(costs: &[RecordCost]) -> String {
+    let top: Vec<&RecordCost> = costs
+        .iter()
+        .filter(|c| c.lifetime_tokens > 0)
+        .take(10)
+        .collect();
+    if top.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("most expensive records (lifetime recall tokens):\n");
+    for c in top {
+        out.push_str(&format!(
+            "#{}: {} returns x {} tokens = {} tokens\n",
+            c.id, c.returns, c.cost_per_recall, c.lifetime_tokens
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+// ---------- Waste report (#97) ----------
+
+/// How many top waste records `larp waste` lists.
+pub const WASTE_TOP_N: usize = 20;
+/// Salience below this is "low" for the waste action (#97): the same
+/// 0.3 threshold aged summarisation (#43) uses for "not worth keeping
+/// long".
+pub const WASTE_FORGET_SALIENCE: f32 = 0.3;
+/// A record costing more than this many tokens per recall is "long"
+/// for the waste action (#97): worth summarising rather than
+/// returning whole.
+pub const WASTE_SUMMARISE_TOKENS: usize = 120;
+
+/// What `larp waste` suggests doing with a record (#97).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasteAction {
+    /// Low salience: the record is rarely recalled AND not valued —
+    /// forget it first.
+    Forget,
+    /// Long and valued: keep the knowledge, shorten the record.
+    Summarise,
+    /// Short and valued: nothing to do yet, but it is on the list
+    /// because it is rarely recalled.
+    Review,
+}
+
+impl WasteAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            WasteAction::Forget => "forget",
+            WasteAction::Summarise => "summarise",
+            WasteAction::Review => "review",
+        }
+    }
+}
+
+/// One line of the waste ranking (#97).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasteEntry {
+    pub id: u64,
+    pub returns: usize,
+    pub lifetime_tokens: usize,
+    pub cost_per_recall: usize,
+    /// Waste: the record's own cost discounted by how often it is
+    /// actually used. See [`waste_ranking`] for why this is the
+    /// record's cost, not its lifetime tokens.
+    pub waste: f64,
+    pub action: WasteAction,
+}
+
+/// The top-`WASTE_TOP_N` records by waste (#97) — the exact list of
+/// what to summarise or forget first.
+///
+/// Waste is `cost_per_recall / (1 + returns)`: a long record nobody
+/// recalls scores its full cost, a record recalled 100 times scores
+/// ~1% of its cost. The obvious formula, `lifetime_tokens /
+/// (1 + returns)`, was NOT used: lifetime is returns x cost, so a
+/// never-returned record has lifetime 0 and would score 0 — exactly
+/// the records that should be forgotten first would vanish from the
+/// list. Records the file no longer holds are excluded (nothing to
+/// summarise or forget). Ties break by lowest id.
+pub fn waste_ranking(entries: &[RecallLedgerEntry], records: &[Record]) -> Vec<WasteEntry> {
+    let costs = record_costs(entries, records);
+    let by_id: BTreeMap<u64, &Record> = records.iter().map(|r| (r.id, r)).collect();
+    let mut out: Vec<WasteEntry> = Vec::new();
+    for c in costs {
+        let Some(r) = by_id.get(&c.id) else {
+            continue; // gone from the file: nothing to do with it
+        };
+        let waste = c.cost_per_recall as f64 / (1 + c.returns) as f64;
+        let action = if r.salience < WASTE_FORGET_SALIENCE {
+            WasteAction::Forget
+        } else if c.cost_per_recall > WASTE_SUMMARISE_TOKENS {
+            WasteAction::Summarise
+        } else {
+            WasteAction::Review
+        };
+        out.push(WasteEntry {
+            id: c.id,
+            returns: c.returns,
+            lifetime_tokens: c.lifetime_tokens,
+            cost_per_recall: c.cost_per_recall,
+            waste,
+            action,
+        });
+    }
+    out.sort_by(|a, b| b.waste.total_cmp(&a.waste).then(a.id.cmp(&b.id)));
+    out.truncate(WASTE_TOP_N);
+    out
+}
+
+/// Render a waste ranking as `larp waste` prints it (#97).
+pub fn waste_report_text(entries: &[WasteEntry]) -> String {
+    if entries.is_empty() {
+        return "no records to rank".to_string();
+    }
+    let mut out = String::from(
+        "waste: top records by tokens-spent-vs-credit (waste = cost per recall / (1 + returns)):\n",
+    );
+    for e in entries {
+        out.push_str(&format!(
+            "#{}: waste={:.1} lifetime={} tokens returns={} cost={} tokens action={}\n",
+            e.id,
+            e.waste,
+            e.lifetime_tokens,
+            e.returns,
+            e.cost_per_recall,
+            e.action.name()
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+// ---------- The 100M counter (#100) ----------
+
+/// The cumulative-savings goal `larp tokens --saved` measures
+/// progress toward (#100).
+pub const SAVINGS_GOAL_TOKENS: usize = 100_000_000;
+
+/// Cumulative recall savings vs the v1.4 baseline (#100).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavingsReport {
+    /// What the same recalls would have cost under the baseline.
+    pub baseline_tokens: usize,
+    /// What they actually cost (the ledger's `tokens_used` sums).
+    pub actual_tokens: usize,
+    /// Baseline minus actual, per recall, floored at 0.
+    pub saved_tokens: usize,
+}
+
+/// Cumulative estimated savings vs the v1.4 baseline (#100).
+///
+/// The baseline is naive full recall: for each ledger entry, the full
+/// uncapped text of every record that recall returned, counted with
+/// [`record_recall_tokens`] (the same estimator the actuals use).
+/// Saving per recall is baseline minus actual, floored at 0 — a
+/// recall whose returned records have since been deleted contributes
+/// nothing (their baseline cost is unknowable), never a negative
+/// saving. The total is an ESTIMATE, not an audit: record texts may
+/// have changed since the recall, so the baseline is recomputed from
+/// current texts. If a saving cannot be shown in the ledger, it does
+/// not count — that is the rule this counter is built on.
+pub fn tokens_saved(entries: &[RecallLedgerEntry], records: &[Record]) -> SavingsReport {
+    let by_id: BTreeMap<u64, &Record> = records.iter().map(|r| (r.id, r)).collect();
+    let mut baseline = 0usize;
+    let mut actual = 0usize;
+    let mut saved = 0usize;
+    for e in entries {
+        let base: usize = e
+            .record_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).map(|r| record_recall_tokens(r)))
+            .sum();
+        baseline += base;
+        actual += e.tokens_used;
+        saved += base.saturating_sub(e.tokens_used);
+    }
+    SavingsReport {
+        baseline_tokens: baseline,
+        actual_tokens: actual,
+        saved_tokens: saved,
+    }
+}
+
+/// Render a [`SavingsReport`] as `larp tokens --saved` prints it
+/// (#100): baseline, actual, saved, and progress toward 100M.
+pub fn savings_report_text(report: &SavingsReport) -> String {
+    let pct = report.saved_tokens as f64 / SAVINGS_GOAL_TOKENS as f64 * 100.0;
+    format!(
+        "baseline: {} tokens (v1.4 naive full recall — full text of every returned record, recomputed from current texts; estimate)\nactual: {} tokens\nsaved: {} tokens ({:.2}% of 100M)",
+        report.baseline_tokens, report.actual_tokens, report.saved_tokens, pct
+    )
+}
+
+// ---------- Budget config file (#98) ----------
+
+/// Per-client recall budgets from `.larp.toml` (#98).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BudgetConfig {
+    /// Client name -> budget in tokens, from the `[budgets]` table.
+    pub budgets: BTreeMap<String, usize>,
+}
+
+impl BudgetConfig {
+    /// The budget for a client: an exact name match first, then the
+    /// `default` key, else `None` (the caller falls back to the
+    /// adaptive default, #6). Names match exactly — no case folding.
+    pub fn budget_for(&self, client: Option<&str>) -> Option<usize> {
+        if let Some(name) = client {
+            if let Some(n) = self.budgets.get(name) {
+                return Some(*n);
+            }
+        }
+        self.budgets.get("default").copied()
+    }
+}
+
+/// The config path for a memory file (#98): `.larp.toml` next to it.
+pub fn budget_config_path(file: &Path) -> PathBuf {
+    match file.parent() {
+        Some(dir) => dir.join(".larp.toml"),
+        None => PathBuf::from(".larp.toml"),
+    }
+}
+
+/// Parse `.larp.toml` text (#98). Minimal hand parser — no new crates:
+/// only the `[budgets]` table is read, as `name = <integer>` lines.
+/// `#` starts a comment; other sections and malformed lines are
+/// ignored, so a bad config never breaks a recall. Format:
+/// ```toml
+/// [budgets]
+/// claude-code = 2000
+/// cron = 500
+/// default = 1000
+/// ```
+pub fn parse_budget_config(text: &str) -> BudgetConfig {
+    let mut budgets = BTreeMap::new();
+    let mut in_budgets = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_budgets = line == "[budgets]";
+            continue;
+        }
+        if !in_budgets {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let Ok(n) = v.trim().parse::<usize>() else {
+            continue;
+        };
+        if !key.is_empty() {
+            budgets.insert(key.to_string(), n);
+        }
+    }
+    BudgetConfig { budgets }
+}
+
+/// Read the `.larp.toml` next to a memory file (#98). A missing or
+/// unreadable file reads as no budgets — never an error.
+pub fn read_budget_config(file: &Path) -> BudgetConfig {
+    match std::fs::read_to_string(budget_config_path(file)) {
+        Ok(text) => parse_budget_config(&text),
+        Err(_) => BudgetConfig::default(),
+    }
+}
+
+// ---------- Standard recall set: bench-recall (#95) and the CI token gate (#96) ----------
+
+/// One query of the standard recall set (#95/#96): the class the
+/// semantic bench uses (keyword / paraphrase / trap), the query, and
+/// the record ids that answer it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchQuery {
+    pub class: &'static str,
+    pub query: &'static str,
+    pub gold: &'static [u64],
+}
+
+fn bench_long_record(base: &str, repeats: usize) -> String {
+    std::iter::repeat_n(format!("{base} "), repeats)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The standard recall corpus (#95/#96): the same 16 records
+/// `examples/semantic_bench.rs` uses, in the same order, so record
+/// ids 1..=16 match the gold ids in [`bench_corpus_queries`]. Twelve
+/// short records plus 4 long ones (~300 tokens each, so the sidecar
+/// holds 2 chunks and the best-chunk rule is exercised by the
+/// semantic bench).
+pub fn bench_corpus_texts() -> Vec<String> {
+    vec![
+        "the user prefers rust for backend work".to_string(),
+        "home base is Ottawa".to_string(),
+        "client will not pay the outstanding invoice".to_string(),
+        "the invoice template was updated last week".to_string(),
+        "the user drinks espresso every morning".to_string(),
+        "the user likes tea in the afternoon".to_string(),
+        "meeting notes: discussed quarterly planning and agreed to follow up next week"
+            .to_string(),
+        "the user debugged a flaky integration test for two hours and found a race condition in the retry logic".to_string(),
+        "pricing page needs a clearer call to action".to_string(),
+        "the user prefers python for data scripts".to_string(),
+        "the dog's name is Biscuit".to_string(),
+        "flight to Ahmedabad departs January 7".to_string(),
+        bench_long_record(
+            "The quarterly planning session covered API rate limits, onboarding flow, and the pricing page. The team agreed to follow up next week with the owners of each workstream.",
+            10,
+        ),
+        bench_long_record(
+            "The flaky integration test failed intermittently for two hours before the race condition in the retry logic was found and fixed with a backoff.",
+            12,
+        ),
+        bench_long_record(
+            "The database migration runbook lists the steps for moving the production tables with zero downtime, including the rollback plan.",
+            12,
+        ),
+        bench_long_record(
+            "The onboarding flow for new hires covers the codebase tour, the on-call rotation, and the first-week checklist.",
+            12,
+        ),
+    ]
+}
+
+/// The standard 9-query recall set (#95/#96): keyword queries share
+/// tokens with the gold, paraphrase queries share none, trap queries
+/// share a token with a distractor that outranks the gold on keywords
+/// alone.
+pub fn bench_corpus_queries() -> Vec<BenchQuery> {
+    vec![
+        BenchQuery {
+            class: "keyword",
+            query: "rust",
+            gold: &[1],
+        },
+        BenchQuery {
+            class: "keyword",
+            query: "invoice template",
+            gold: &[4],
+        },
+        BenchQuery {
+            class: "keyword",
+            query: "quarterly planning",
+            gold: &[7, 13],
+        },
+        BenchQuery {
+            class: "keyword",
+            query: "race condition",
+            gold: &[8, 14],
+        },
+        BenchQuery {
+            class: "paraphrase",
+            query: "unpaid bill",
+            gold: &[3],
+        },
+        BenchQuery {
+            class: "paraphrase",
+            query: "early caffeine",
+            gold: &[5],
+        },
+        BenchQuery {
+            class: "paraphrase",
+            query: "lives in the capital",
+            gold: &[2],
+        },
+        BenchQuery {
+            class: "trap",
+            query: "the user likes coffee",
+            gold: &[5],
+        },
+        BenchQuery {
+            class: "trap",
+            query: "tea every morning",
+            gold: &[5],
+        },
+    ]
+}
+
+/// The cap settings `larp bench-recall` A/Bs (#95): uncapped, then
+/// 50 / 120 / 500 characters per record. 0 on the CLI means uncapped
+/// (`None` here).
+pub const BENCH_RECALL_CAPS: [Option<usize>; 4] = [None, Some(50), Some(120), Some(500)];
+/// The fixed token budget the standard set runs under (#95/#96):
+/// 500, the small preset and the adaptive budget for a short query.
+pub const BENCH_RECALL_MAX_TOKENS: usize = 500;
+
+/// One query's result at one cap (#95/#96).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchQueryResult {
+    pub query: &'static str,
+    pub tokens_used: usize,
+    pub records: usize,
+    pub hit1: bool,
+    pub hit5: bool,
+}
+
+/// Run the standard 9-query set at one cap (#95/#96): BM25 recall
+/// (`recall_with`, no vectors), fixed budget, one [`BenchQueryResult`]
+/// per query in corpus order. Hit@1 is the gold in the first returned
+/// record; any-hit@5 is the gold in the first five.
+pub fn bench_cap_detail(
+    records: &[Record],
+    cap_chars: Option<usize>,
+    max_tokens: usize,
+    now: i64,
+) -> Vec<BenchQueryResult> {
+    let opts = RecallOptions {
+        max_record_chars: cap_chars,
+        ..Default::default()
+    };
+    bench_corpus_queries()
+        .iter()
+        .map(|q| {
+            let (picked, used) = recall_with(records, q.query, max_tokens, &opts, None, None, now);
+            let ids: Vec<u64> = picked.iter().map(|s| s.record.id).collect();
+            BenchQueryResult {
+                query: q.query,
+                tokens_used: used,
+                records: picked.len(),
+                hit1: ids.first().is_some_and(|id| q.gold.contains(id)),
+                hit5: ids.iter().take(5).any(|id| q.gold.contains(id)),
+            }
+        })
+        .collect()
+}
+
+/// One cap's totals over the standard set (#95).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapBench {
+    pub cap_chars: Option<usize>,
+    pub max_tokens: usize,
+    pub questions: usize,
+    pub tokens_used: usize,
+    pub hit1: usize,
+    pub hit5: usize,
+}
+
+impl CapBench {
+    /// Tokens per answered question (#95): total tokens divided by
+    /// questions answered correctly (hit@1). `None` when no question
+    /// was answered — a cap that answers nothing has no
+    /// tokens-per-answer, however cheap it is.
+    pub fn tokens_per_correct(&self) -> Option<f64> {
+        if self.hit1 == 0 {
+            None
+        } else {
+            Some(self.tokens_used as f64 / self.hit1 as f64)
+        }
+    }
+}
+
+/// Run the standard set at each cap (#95): one [`CapBench`] per cap,
+/// in the order given.
+pub fn bench_caps(
+    records: &[Record],
+    caps: &[Option<usize>],
+    max_tokens: usize,
+    now: i64,
+) -> Vec<CapBench> {
+    caps.iter()
+        .map(|cap| {
+            let detail = bench_cap_detail(records, *cap, max_tokens, now);
+            CapBench {
+                cap_chars: *cap,
+                max_tokens,
+                questions: detail.len(),
+                tokens_used: detail.iter().map(|d| d.tokens_used).sum(),
+                hit1: detail.iter().filter(|d| d.hit1).count(),
+                hit5: detail.iter().filter(|d| d.hit5).count(),
+            }
+        })
+        .collect()
+}
+
+/// Pick the recommended cap (#95): the cheapest (fewest tokens) cap
+/// whose hit@1 is within 1 of the best hit@1. A cap that drops
+/// accuracy below that bar is never recommended, however cheap it is.
+/// Returns the index into `results`, or `None` when no cap answered
+/// any question (there is nothing to recommend then).
+pub fn recommend_cap(results: &[CapBench]) -> Option<usize> {
+    let best = results.iter().map(|r| r.hit1).max()?;
+    if best == 0 {
+        return None;
+    }
+    let threshold = best.saturating_sub(1);
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.hit1 >= threshold)
+        .min_by_key(|(i, r)| (r.tokens_used, *i))
+        .map(|(i, _)| i)
+}
+
+/// Render the bench-recall table plus recommendation (#95). Accuracy
+/// sits next to tokens on every row: a cap that saves tokens by
+/// losing answers is visible as a hit@1 drop, not a win.
+pub fn bench_recall_report(results: &[CapBench]) -> String {
+    if results.is_empty() {
+        return "bench-recall: no caps measured".to_string();
+    }
+    let max_tokens = results[0].max_tokens;
+    let questions = results[0].questions;
+    // The tally is the fill tally: exact counts when the bundled
+    // tokenizer is available, else the chars/4 estimate — the same
+    // dependence `larp recall` has, so the header says which.
+    let estimator = if token_counter().is_exact() {
+        "exact token counts"
+    } else {
+        "chars/4 estimates"
+    };
+    let mut out = format!(
+        "bench-recall: {questions} questions, {max_tokens}-token budget, BM25 recall ({estimator})\n"
+    );
+    out.push_str("cap        tokens  hit@1  hit@5  tokens/correct\n");
+    for r in results {
+        let cap = match r.cap_chars {
+            Some(n) => n.to_string(),
+            None => "uncapped".to_string(),
+        };
+        let per = match r.tokens_per_correct() {
+            Some(v) => format!("{v:.1}"),
+            None => "-".to_string(),
+        };
+        out.push_str(&format!(
+            "{cap:<11}{:>6}  {:>5}  {:>5}  {:>14}\n",
+            r.tokens_used, r.hit1, r.hit5, per
+        ));
+    }
+    match recommend_cap(results) {
+        Some(i) => {
+            let r = &results[i];
+            let best = results.iter().map(|r| r.hit1).max().unwrap_or(0);
+            let cap = match r.cap_chars {
+                Some(n) => n.to_string(),
+                None => "uncapped".to_string(),
+            };
+            let per = r
+                .tokens_per_correct()
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "recommendation: cap {cap} (cheapest with hit@1 >= best - 1 = {}; {} tokens per correct answer)",
+                best.saturating_sub(1),
+                per
+            ));
+        }
+        None => out.push_str("recommendation: none — no cap answered any question"),
+    }
+    out.trim_end().to_string()
+}
+
+/// The #96 CI gate predicate: the current token cost passes when it
+/// is at most the baseline + 10% headroom (inclusive). The Python
+/// gate (`.github/scripts/check-tokens.py`) implements the same rule;
+/// this is the unit-testable copy.
+pub fn token_gate_allows(current: usize, baseline: usize) -> bool {
+    (current as u128) * 10 <= (baseline as u128) * 11
+}
+
 /// Make stored text safe to print on one line for a human or an agent.
 ///
 /// Memory text and tags are untrusted data: they may come from a hostile
@@ -5651,6 +6281,243 @@ mod tests {
             tokens_report(&entries, 7, 1_700_000_000 - 20 * 86_400),
             "no recall data in the last 7 days"
         );
+    }
+
+    fn cost_entry(query: &str, tokens_used: usize, record_ids: Vec<u64>) -> RecallLedgerEntry {
+        RecallLedgerEntry {
+            ts: 1_700_000_000,
+            query: query.to_string(),
+            max_tokens: 500,
+            tokens_used,
+            records: record_ids.len(),
+            types: BTreeMap::new(),
+            record_ids,
+            file_stat: None,
+        }
+    }
+
+    fn cost_record(id: u64, salience: f32, text: &str) -> Record {
+        let mut r = Record::new(RecordType::Fact, salience, 0, text.to_string());
+        r.id = id;
+        r
+    }
+
+    #[test]
+    fn record_costs_ranks_most_returned_times_most_expensive_first() {
+        // #92: lifetime = returns x cost; most expensive first; a
+        // never-returned record costs 0; a ledger id the file no
+        // longer holds keeps its returns but costs 0.
+        let long = "word ".repeat(150); // ~750 chars, ~190 tokens
+        let records = vec![
+            cost_record(1, 0.9, &long),
+            cost_record(2, 0.9, &long),
+            cost_record(3, 0.9, "short note"),
+            cost_record(4, 0.9, &long), // never returned
+        ];
+        let entries = vec![
+            cost_entry("a", 10, vec![1]),
+            cost_entry("a", 10, vec![1]),
+            cost_entry("a", 10, vec![1]),
+            cost_entry("b", 10, vec![2]),
+            cost_entry("c", 10, vec![3]),
+            cost_entry("d", 10, vec![99]), // deleted record, 1 return
+        ];
+        let costs = record_costs(&entries, &records);
+        assert_eq!(costs[0].id, 1); // 3 returns x long = most expensive
+        assert_eq!(costs[0].returns, 3);
+        assert_eq!(
+            costs[0].lifetime_tokens,
+            costs[0].returns * costs[0].cost_per_recall
+        );
+        assert_eq!(costs[1].id, 2); // 1 return x long
+        assert_eq!(costs[2].id, 3); // 1 return x short
+        assert_eq!(costs[3].id, 99); // 1 return, record gone: 0
+        assert_eq!(costs[3].returns, 1);
+        assert_eq!(costs[3].lifetime_tokens, 0);
+        assert_eq!(costs[4].id, 4); // never returned: 0
+        assert_eq!(costs[4].returns, 0);
+        assert_eq!(costs[4].lifetime_tokens, 0);
+        let gone = costs.iter().find(|c| c.id == 99).unwrap();
+        assert_eq!(gone.returns, 1);
+        assert_eq!(gone.cost_per_recall, 0);
+        assert_eq!(gone.lifetime_tokens, 0);
+        // The report lists the top 10 with returns, and is empty
+        // when nothing was ever returned.
+        let report = expensive_records_report(&costs);
+        assert!(report.contains("most expensive records"), "{report}");
+        assert!(report.contains("#1: 3 returns"), "{report}");
+        assert!(!report.contains("#4:"), "{report}");
+        assert!(!report.contains("#99:"), "{report}");
+        assert_eq!(expensive_records_report(&[]), "");
+    }
+
+    #[test]
+    fn waste_ranking_never_returned_long_outranks_often_returned_long() {
+        // #97: waste = cost / (1 + returns). A long never-returned
+        // record scores its full cost; the same record returned 100
+        // times scores ~1% of it.
+        let long = "word ".repeat(120); // ~600 chars, >120 tokens
+        let records = vec![
+            cost_record(1, 0.9, &long),  // long, never returned
+            cost_record(2, 0.9, &long),  // long, returned 100 times
+            cost_record(3, 0.1, "tiny"), // short, low salience
+        ];
+        let mut entries = Vec::new();
+        for _ in 0..100 {
+            entries.push(cost_entry("q", 10, vec![2]));
+        }
+        let waste = waste_ranking(&entries, &records);
+        assert_eq!(waste[0].id, 1, "{waste:?}");
+        assert_eq!(waste[0].action, WasteAction::Summarise);
+        assert_eq!(waste[1].id, 3, "{waste:?}");
+        assert_eq!(waste[1].action, WasteAction::Forget);
+        assert_eq!(waste[2].id, 2, "{waste:?}");
+        assert!(waste[2].waste < waste[0].waste / 50.0, "{waste:?}");
+        let text = waste_report_text(&waste);
+        assert!(text.contains("action=summarise"), "{text}");
+        assert!(text.contains("action=forget"), "{text}");
+        assert_eq!(waste_report_text(&[]), "no records to rank");
+    }
+
+    #[test]
+    fn tokens_saved_sums_baseline_minus_actual_and_zero_for_empty_ledger() {
+        // #100: baseline = full text of every returned record
+        // (current texts, same estimator); saving per recall is
+        // floored at 0; a deleted record contributes nothing.
+        let records = vec![
+            cost_record(1, 0.9, "rust is the systems language for backend work"),
+            cost_record(2, 0.9, "the user prefers tea in the afternoon"),
+        ];
+        let entries = vec![
+            cost_entry("rust", 10, vec![1, 2]),
+            cost_entry("tea", 5, vec![2]),
+            cost_entry("gone", 7, vec![99]),
+        ];
+        let report = tokens_saved(&entries, &records);
+        let c1 = record_recall_tokens(&records[0]);
+        let c2 = record_recall_tokens(&records[1]);
+        assert_eq!(report.baseline_tokens, c1 + 2 * c2);
+        assert_eq!(report.actual_tokens, 22);
+        assert_eq!(
+            report.saved_tokens,
+            (c1 + c2).saturating_sub(10) + c2.saturating_sub(5)
+        );
+        let text = savings_report_text(&report);
+        assert!(
+            text.contains(&format!("saved: {} tokens", report.saved_tokens)),
+            "{text}"
+        );
+        assert!(text.contains("100M"), "{text}");
+        let empty = tokens_saved(&[], &records);
+        assert_eq!(empty.saved_tokens, 0);
+        assert_eq!(empty.baseline_tokens, 0);
+        assert_eq!(empty.actual_tokens, 0);
+    }
+
+    #[test]
+    fn budget_config_parses_budgets_table_and_falls_back() {
+        // #98: [budgets] only; comments and other sections ignored;
+        // malformed lines ignored; exact name, then `default`.
+        let cfg = parse_budget_config(
+            "# comment\n[budgets]\nclaude-code = 2000\ncron = 500\ndefault = 1000\nbad = nope\n[other]\nclaude-code = 1\n",
+        );
+        assert_eq!(cfg.budget_for(Some("claude-code")), Some(2000));
+        assert_eq!(cfg.budget_for(Some("cron")), Some(500));
+        assert_eq!(cfg.budget_for(Some("unknown")), Some(1000));
+        assert_eq!(cfg.budget_for(None), Some(1000));
+        assert_eq!(
+            parse_budget_config("[budgets]\nclaude-code = 2000\n").budget_for(Some("other")),
+            None
+        );
+        assert_eq!(parse_budget_config("").budget_for(None), None);
+        assert_eq!(
+            budget_config_path(Path::new("/tmp/x/memory.larp")),
+            PathBuf::from("/tmp/x/.larp.toml")
+        );
+        assert_eq!(
+            read_budget_config(Path::new("/tmp/does-not-exist/memory.larp")),
+            BudgetConfig::default()
+        );
+    }
+
+    fn bench_record(id: u64, text: String) -> Record {
+        let mut r = Record::new(RecordType::Fact, 0.9, 0, text);
+        r.id = id;
+        r
+    }
+
+    #[test]
+    fn bench_caps_runs_the_standard_set() {
+        // #95/#96: 9 questions at each of the 4 caps; hit@5 is never
+        // below hit@1; every cap spends tokens.
+        let records: Vec<Record> = bench_corpus_texts()
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| bench_record((i + 1) as u64, t))
+            .collect();
+        assert_eq!(bench_corpus_queries().len(), 9);
+        let results = bench_caps(
+            &records,
+            &BENCH_RECALL_CAPS,
+            BENCH_RECALL_MAX_TOKENS,
+            now_unix(),
+        );
+        assert_eq!(results.len(), 4);
+        for r in &results {
+            assert_eq!(r.questions, 9);
+            assert!(r.tokens_used > 0, "{r:?}");
+            assert!(r.hit5 >= r.hit1, "{r:?}");
+        }
+        assert!(recommend_cap(&results).is_some());
+        let report = bench_recall_report(&results);
+        assert!(report.contains("bench-recall: 9 questions"), "{report}");
+        assert!(report.contains("recommendation: cap"), "{report}");
+    }
+
+    #[test]
+    fn recommend_cap_picks_cheapest_accurate_cap() {
+        // #95: cheapest cap with hit@1 >= best - 1 wins; a cheaper
+        // cap that drops accuracy below the bar is not recommended;
+        // no correct answers means no recommendation.
+        let cap = |c: Option<usize>, tokens: usize, hit1: usize| CapBench {
+            cap_chars: c,
+            max_tokens: 500,
+            questions: 9,
+            tokens_used: tokens,
+            hit1,
+            hit5: hit1,
+        };
+        let results = vec![
+            cap(None, 1000, 5),
+            cap(Some(50), 400, 5),
+            cap(Some(120), 600, 4),
+            cap(Some(500), 900, 3),
+        ];
+        assert_eq!(recommend_cap(&results), Some(1)); // cap 50
+                                                      // Cap 50 is cheaper still but drops to hit@1 3 < 4: not it.
+        let results = vec![
+            cap(None, 1000, 5),
+            cap(Some(50), 100, 3),
+            cap(Some(120), 600, 4),
+            cap(Some(500), 900, 5),
+        ];
+        assert_eq!(recommend_cap(&results), Some(2)); // cap 120
+        assert_eq!(
+            recommend_cap(&[cap(None, 10, 0), cap(Some(50), 5, 0)]),
+            None
+        );
+        assert_eq!(cap(Some(50), 400, 5).tokens_per_correct(), Some(80.0));
+        assert_eq!(cap(Some(50), 400, 0).tokens_per_correct(), None);
+        assert_eq!(bench_recall_report(&[]), "bench-recall: no caps measured");
+    }
+
+    #[test]
+    fn token_gate_allows_ten_percent_headroom() {
+        // #96: at most baseline + 10%, inclusive.
+        assert!(token_gate_allows(1000, 1000));
+        assert!(token_gate_allows(1100, 1000));
+        assert!(!token_gate_allows(1101, 1000));
+        assert!(token_gate_allows(0, 0));
     }
 
     #[test]

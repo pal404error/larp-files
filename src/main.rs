@@ -9,20 +9,22 @@ use larp_memory::sidecar::{
     build_index, file_stat, read_sidecar, sidecar_path, Embedder, Quantisation, Sidecar,
 };
 use larp_memory::{
-    adaptive_budget, append_ledger_entry, append_record, apply_dedup, budget_preset, compact,
-    compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, dict_path,
-    display_tags, display_text_mode, dump_markdown, end_session, evict_zero_credit, export_jsonl,
+    adaptive_budget, append_ledger_entry, append_record, apply_dedup, bench_caps,
+    bench_corpus_texts, bench_recall_report, budget_preset, compact, compact_merge_tombstones,
+    create_file, dedup_dry_run_text, default_ttl, dict_path, display_tags, display_text_mode,
+    dump_markdown, end_session, evict_zero_credit, expensive_records_report, export_jsonl,
     extract_preferences, find_duplicate, forget_below, forget_marker, gc_maintenance,
     gc_report_text, hybrid_search_filtered, import_jsonl, ledger_file_stat, live_records,
     long_episode_warning, now_unix, parse_markdown, picked_display_text, promote_record,
-    qa_cache_ids, read_archives, read_file, read_ledger, recall_with, receipt_line,
-    record_summary_line, repair_file, search_filtered, sleep_maintenance, sleep_report_text,
-    split_sentences, stats_text_budget, store_record, summarise_aged, summarise_session,
-    token_counter, tokens_report, top_returned_ids, train_dict, type_counts, verify_file,
-    visible_records, Filter, GcOptions, RecallLedgerEntry, RecallOptions, Record, RecordType,
-    RememberOutcome, TruncateMode, DEFAULT_BUDGET_WARN_TOKENS, META_SESSION, META_TLDR,
-    MMR_LAMBDA_DEFAULT, SALIENCE_FLOOR, SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS,
-    ZERO_CREDIT_MIN_RECALLS,
+    qa_cache_ids, read_archives, read_budget_config, read_file, read_ledger, recall_with,
+    receipt_line, record_costs, record_summary_line, repair_file, savings_report_text,
+    search_filtered, sleep_maintenance, sleep_report_text, split_sentences, stats_text_budget,
+    store_record, summarise_aged, summarise_session, token_counter, tokens_report, tokens_saved,
+    top_returned_ids, train_dict, type_counts, verify_file, visible_records, waste_ranking,
+    waste_report_text, Filter, GcOptions, RecallLedgerEntry, RecallOptions, Record, RecordType,
+    RememberOutcome, TruncateMode, BENCH_RECALL_CAPS, BENCH_RECALL_MAX_TOKENS,
+    DEFAULT_BUDGET_WARN_TOKENS, META_SESSION, META_TLDR, MMR_LAMBDA_DEFAULT, SALIENCE_FLOOR,
+    SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS, ZERO_CREDIT_MIN_RECALLS,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,7 +41,7 @@ fn usage() -> &'static str {
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--archive] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--archive] [--max-tokens <n>|--budget <small|medium|large>] [--client <name>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
      \x20 summarise-session [--tag <t>] [--since <unix-ts>]\n\
      \x20 summarise-aged\n\
      \x20 extract-preferences [--tag <t>]\n\
@@ -49,7 +51,9 @@ fn usage() -> &'static str {
      \x20 evict-zero-credit [--recalls <n>] [--dry-run]\n\
      \x20 promote <id>\n\
      \x20 end-session [<id>]\n\
-     \x20 tokens [--days <n>|--week]\n\
+     \x20 tokens [--days <n>|--week] [--saved]\n\
+     \x20 waste\n\
+     \x20 bench-recall\n\
      \x20 compact\n\
      \x20 dedup [--dry-run|--apply|--compact]\n\
      \x20 stats [--budget-warn <tokens>]\n\
@@ -61,7 +65,7 @@ fn usage() -> &'static str {
      \x20 repair\n\
      \x20 index [--force] [--quant fp32|fp16|int8]\n\
      \x20 dict [--force]\n\
-     \x20 mcp"
+     \x20 mcp [--session-budget <n>]"
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -755,6 +759,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--truncate",
                     "--budget",
                     "--mmr-lambda",
+                    "--client",
                 ],
                 &[
                     "--semantic",
@@ -776,7 +781,16 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 if session_start {
                     SESSION_START_BUDGET
                 } else {
-                    adaptive_budget(&query)
+                    // #98: a per-client budget from `.larp.toml` next
+                    // to the file (--client, else LARP_CLIENT) wins
+                    // over the adaptive default; an explicit budget
+                    // wins over it. A session-start recall keeps its
+                    // fixed 500 (the bundle is keyed on it).
+                    let client =
+                        flag_value(rest, "--client").or_else(|| std::env::var("LARP_CLIENT").ok());
+                    read_budget_config(file)
+                        .budget_for(client.as_deref())
+                        .unwrap_or_else(|| adaptive_budget(&query))
                 }
             });
             let data = read_file(file)?;
@@ -1084,7 +1098,56 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             // 7-day window; --days <n> overrides it.
             let days: u32 = parse_flag(rest, "--days", 7)?;
             let entries = read_ledger(file);
+            if has_flag(rest, "--saved") {
+                // #100: cumulative savings vs the v1.4 baseline, over
+                // the whole ledger — the counter is cumulative, so no
+                // --days window applies here.
+                let data = read_file(file)?;
+                println!(
+                    "{}",
+                    savings_report_text(&tokens_saved(&entries, &data.records))
+                );
+                return Ok(());
+            }
             println!("{}", tokens_report(&entries, days, now_unix()));
+            // #92: the most expensive records, from the same ledger.
+            let data = read_file(file)?;
+            let section = expensive_records_report(&record_costs(&entries, &data.records));
+            if !section.is_empty() {
+                println!("{section}");
+            }
+            Ok(())
+        }
+        "waste" => {
+            // #97: the top 20 records by tokens-spent-vs-credit.
+            let entries = read_ledger(file);
+            let data = read_file(file)?;
+            println!(
+                "{}",
+                waste_report_text(&waste_ranking(&entries, &data.records))
+            );
+            Ok(())
+        }
+        "bench-recall" => {
+            // #95: A/B the per-record caps on the standard 9-query
+            // set (the same corpus as semantic_bench). Records are
+            // built in memory with ids 1..=16, matching the gold ids.
+            let records: Vec<Record> = bench_corpus_texts()
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let mut r = Record::new(RecordType::Fact, 0.9, 0, text);
+                    r.id = (i + 1) as u64;
+                    r
+                })
+                .collect();
+            let results = bench_caps(
+                &records,
+                &BENCH_RECALL_CAPS,
+                BENCH_RECALL_MAX_TOKENS,
+                now_unix(),
+            );
+            println!("{}", bench_recall_report(&results));
             Ok(())
         }
         "compact" => {
@@ -1394,7 +1457,29 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             println!("dictionary: {}", dict_path(file).display());
             Ok(())
         }
-        "mcp" => mcp::run(file),
+        "mcp" => {
+            // #93: opt-in per-session recall budget — the flag wins
+            // over LARP_SESSION_BUDGET. Default: unlimited. A default
+            // limit would break existing sessions, so the budget is
+            // opt-in by design.
+            let session_budget = match flag_value(rest, "--session-budget") {
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid value for --session-budget: '{v}'"))?,
+                ),
+                None => match std::env::var("LARP_SESSION_BUDGET") {
+                    Ok(v) => match v.trim().parse() {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            eprintln!("warning: ignoring invalid LARP_SESSION_BUDGET: '{v}'");
+                            None
+                        }
+                    },
+                    Err(_) => None,
+                },
+            };
+            mcp::run(file, session_budget)
+        }
         _ => {
             let _ = has_flag;
             Err(format!("unknown command: {cmd}\n{}", usage()))

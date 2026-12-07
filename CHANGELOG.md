@@ -685,6 +685,106 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   archives), carries no etag, uses no recall/ranking/bundle
   cache, and is not logged to the ledger. With no archive files
   present it returns "no memories found", not an error.
+- **Measurement, budgets & policy, section J (#92, #93, #95,
+  #96, #97, #98, #100):** the ledger (#91) is now the basis for
+  cost accounting, budgeting and the savings counter — no new
+  dependency, no format change.
+- **Per-record cost accounting (#92):** `larp tokens` ends with a
+  "most expensive records" section (top 10 by lifetime tokens).
+  Lifetime cost is returns x the record's current
+  `record_recall_tokens` (exact when the bundled tokenizer is
+  available, else the chars/4 estimate) — an approximation, since
+  the text may have changed since the recall and a recall budgets
+  the shown (possibly capped/chunked) text, not the full text. A
+  record the ledger returned but the file no longer holds keeps
+  its returns and costs 0; a never-returned record costs 0.
+- **Per-session recall budget in the MCP server (#93):** `larp
+  mcp --session-budget <tokens>` or `LARP_SESSION_BUDGET` (flag
+  wins); default is unlimited — a default limit would break
+  existing sessions, so the budget is opt-in. The server tracks
+  cumulative recall tokens spent in the session (fresh recalls
+  only: cached repeats and dry runs cost 0 and don't count).
+  Once the next recall would exceed the budget, the server
+  refuses with the short error `session recall budget exceeded
+  (used X / Y tokens)` and returns no records; the refused
+  recall is not logged and not cached. A cached repeat still
+  returns the cached text after the budget is hit, and dry runs
+  still work. Ranking-cache re-renders are real returns, so they
+  ARE charged (and refused when they would exceed the budget);
+  question-answering-cache hits cost 0 tokens, and archive
+  recalls are an administrative path outside the budget.
+- **A/B the caps (#95):** `larp bench-recall` runs the standard
+  9-query recall set (the same corpus and gold records as
+  `examples/semantic_bench.rs`, now shared from the library) at
+  `max_record_chars` uncapped / 50 / 120 / 500 on a fixed
+  500-token budget, and prints tokens used, hit@1, any-hit@5 and
+  tokens-per-correct-answer per cap, then recommends the cheapest
+  cap whose hit@1 is within 1 of the best hit@1. Accuracy is
+  reported ALONGSIDE tokens on every row: a cap that saves
+  tokens by losing answers is visible as a hit@1 drop, not a
+  win, and is never recommended. Measured on the bench corpus
+  (exact tokenizer): uncapped 1258 tokens, hit@1 5/9; cap 50 209
+  tokens, hit@1 5/9 — 41.8 tokens per correct answer vs 251.6
+  uncapped, same accuracy. The header says which estimator the
+  tally used (exact counts vs chars/4 estimates), since the
+  number depends on it.
+- **CI gate on token spend (#96):** `examples/token_bench.rs`
+  prints the standard set's cost at fixed settings (BM25,
+  500-token budget, uncapped) as `recall_set_tokens: N`, and
+  `.github/scripts/check-tokens.py` fails when it exceeds the
+  baseline in `docs/token-baseline.txt` + 10% headroom — the same
+  shape as the bench gate for size/speed, wired as a step in the
+  benchmarks workflow. Measured 2026-12-07: 1522 tokens in the
+  CI environment (no embedding model, chars/4 tally), 1258 with
+  the exact tokenizer; the baseline is the 1522 and the gate
+  allows up to 1674. The script was verified to fail on an
+  inflated fixture (2000 tokens) and to pass exactly at the
+  limit (1674).
+- **Waste report (#97):** `larp waste` lists the top 20 records
+  by waste, where waste is defined explicitly as
+  `cost_per_recall / (1 + returns)` — a long record nobody
+  recalls scores its full cost, a record recalled 100 times
+  scores ~1% of it. The suggested formula, `lifetime_tokens /
+  (1 + returns)`, was deliberately NOT used: lifetime is returns
+  x cost, so a never-returned record has lifetime 0 and would
+  score 0 — exactly the records that should be forgotten first
+  would vanish from the list. Each line carries id, lifetime
+  tokens, returns, cost per recall and a suggested action:
+  `forget` when salience < 0.3, `summarise` when the record
+  costs > 120 tokens per recall, else `review`. Records the file
+  no longer holds are excluded (nothing to summarise or forget).
+- **Budget config file (#98):** `.larp.toml` next to the memory
+  file maps client names to budgets:
+  ```toml
+  [budgets]
+  claude-code = 2000
+  cron = 500
+  default = 1000
+  ```
+  The client is the MCP `initialize` message's
+  `clientInfo.name` (captured and stored by the server) or
+  `larp recall --client <name>` / `LARP_CLIENT` on the CLI. The
+  config budget applies as the DEFAULT max_tokens when the caller
+  passes no explicit budget (explicit `max_tokens` / `--budget`
+  wins); an unknown client falls back to the `default` key, then
+  to the adaptive default (#6); a missing file changes nothing.
+  A session-start recall keeps its fixed 500-token budget (the
+  bundle is keyed on it). The parser is a minimal hand parser
+  for the `[budgets]` table only (no new crates): `#` comments,
+  other sections and malformed lines are ignored, so a bad
+  config never breaks a recall.
+- **The 100M counter (#100):** `larp tokens --saved` reports
+  cumulative estimated savings vs the v1.4 baseline (naive full
+  recall), with progress toward 100M. The baseline is defined
+  precisely: for each ledger entry, the full uncapped text of
+  every record that recall returned, counted with
+  `record_recall_tokens` (the same estimator the actuals use),
+  recomputed from the records' CURRENT texts. Saving per recall
+  is baseline minus actual, floored at 0; a recall whose
+  returned records have since been deleted contributes nothing.
+  It is an ESTIMATE, not an audit — record texts may have
+  changed since the recall — and if a saving can't be shown in
+  the ledger, it doesn't count.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
