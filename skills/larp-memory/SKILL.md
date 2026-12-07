@@ -7,7 +7,11 @@ description: Give the agent durable memory in a single .larp file — remember f
 
 ## When to use this
 
-- At the start of a session, recall relevant memories before answering.
+- Lazy session start: do NOT recall at session start by default.
+  Recall only when the first user message touches past sessions —
+  and then use the session-start recall (`session_start: true`,
+  preferences + corrections only, 500-token budget), not a full
+  recall. Episodes are for "what happened", not for "hello".
 - When the user states a durable fact or preference ("remember this",
   "I prefer..."), store it with `remember`.
 - When a fact changes, supersede it — never silently rewrite history.
@@ -55,6 +59,14 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   TL;DR and `get` returns the full text. An episode over 2000
   characters earns a warning on the server's stderr (the record is
   still stored). Returns the id only (`stored #<id>`), never the text.
+- `remember_batch` — store several memories in one call instead of
+  one call per memory. Arguments: `records` (array of the same fields
+  `remember` takes — `text`, `type`, `salience`, `ttl_secs`,
+  `supersedes`, `tags`, `meta`, `tldr`). Each record goes through the
+  same shared write path as a single `remember`; the reply is one line
+  per record (`stored #<id>`, `already stored as #<id>`, `merged
+  #<old> into #<new>`, or `error: <reason>` for a bad entry — a bad
+  entry fails that entry, not the batch).
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
   (default: adapts to the query — ≤3 words 500, 4–10 words 1000, >10
   words 2000), `budget` (`small` 500 / `medium` 2000 / `large` 5000;
@@ -69,7 +81,7 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   false), `value_density` (rank by score per token instead of raw
   score; default false), `score_floor` (stop filling before the first
   memory below this raw score, even with budget left; default none),  `prune` (drop a picked tail memory whose query terms are all covered
-  by higher picked memories; default false), `exclude_types` (never return memories of these types, e.g. `["episode"]` for a fact lookup; default none), `exclude_tags` (never return memories carrying any of these tags; default none), `recency_boost` (rank recent memories higher: each non-episode memory's score is multiplied by `1.0 + 0.5 * exp(-age_days / 30)`; default false — episodes are skipped, their recency already lives in the episode decay), `mmr` (re-order picked memories by maximal marginal relevance, so near-duplicates stop sitting next to each other; default false) with `mmr_lambda` (0–1, default 0.65: 1.0 is pure relevance, 0.0 is pure diversity), `chunk` (return only the best at-most-256-token chunk of a long memory, marked `[chunk i/n]`, instead of the whole memory; default false — `get` still returns the whole memory), `pin_top` (boost the 5 most-returned memories from the token ledger by 1.25x and stop the fill early once they cover every query term; default false, no-op with an empty ledger), `two_pass` (with `semantic: true`, run cheap BM25 first and load the embedding model only when BM25 finds nothing; default false), `qa_cache` (opt-in question-answering cache: when the exact same query was recalled before and the file has not changed since, return the records that recall returned — their current summaries, marked `(from earlier recall)` — instead of re-ranking; default false, falls through to normal ranking when there is no usable cached answer). A cap is rank- and
+  by higher picked memories; default false), `exclude_types` (never return memories of these types, e.g. `["episode"]` for a fact lookup; default none), `exclude_tags` (never return memories carrying any of these tags; default none), `recency_boost` (rank recent memories higher: each non-episode memory's score is multiplied by `1.0 + 0.5 * exp(-age_days / 30)`; default false — episodes are skipped, their recency already lives in the episode decay), `mmr` (re-order picked memories by maximal marginal relevance, so near-duplicates stop sitting next to each other; default false) with `mmr_lambda` (0–1, default 0.65: 1.0 is pure relevance, 0.0 is pure diversity), `chunk` (return only the best at-most-256-token chunk of a long memory, marked `[chunk i/n]`, instead of the whole memory; default false — `get` still returns the whole memory), `pin_top` (boost the 5 most-returned memories from the token ledger by 1.25x and stop the fill early once they cover every query term; default false, no-op with an empty ledger), `two_pass` (with `semantic: true`, run cheap BM25 first and load the embedding model only when BM25 finds nothing; default false), `qa_cache` (opt-in question-answering cache: when the exact same query was recalled before and the file has not changed since, return the records that recall returned — their current summaries, marked `(from earlier recall)` — instead of re-ranking; default false, falls through to normal ranking when there is no usable cached answer), `session_start` (session-start recall: preferences + corrections only, on a 500-token budget; default false — an explicit `types` or `max_tokens`/`budget` wins over both defaults; this is the recall to call at session start, see "When to use this"). A cap is rank- and
   type-scaled: the top memory gets the full cap, the second half, the
   third a third, and facts/preferences/corrections get half the room
   episodes get. Ranking is BM25 whole-word match x salience x episode-only recency
@@ -112,6 +124,9 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   default 20; `cursor`, the id to continue after). The last line is
   `next cursor: <id>` or `next cursor: end`.
 - `stats` — counts, size, live vs superseded, token estimate.
+  Records below salience 0.2 are hidden from recall, `list` and the
+  live counts (`below_salience_floor: N` says how many); `get` by id
+  still returns one.
 - Every recall is logged to `<file>.ledger` (timestamp, query, budget,
   tokens used, record count, types, and the ids of the records returned — the ids are what `--pin-top` / `pin_top` reads back); dry runs and cached repeats are
   not logged. See the spend with `larp tokens` on the CLI.
@@ -123,6 +138,8 @@ larp init --client claude   # create the file and write the MCP config
 larp append --type fact --salience 0.9 "the user prefers rust"
 larp append --type fact --tldr "custom one-liner" "long fact text…"   # explicit TL;DR, shown by recall instead of the auto one
 larp recall --max-tokens 2000 rust
+larp recall --session-start rust   # session start: preferences + corrections only, 500-token budget (explicit --type / --max-tokens wins)
+larp remember-batch memories.json   # one JSON array of records from a file (or - for stdin); one outcome line per record
 larp recall --full rust   # whole records; default is one-line summaries (TL;DR / episode lead / first line)
 larp recall --qa-cache rust   # opt-in: reuse the earlier recall of this exact query while the file is unchanged, marked `(from earlier recall)`
 larp summarise-session --tag sprint   # roll a session's episodes into one summary record (also `--since <unix-ts>`)
@@ -164,5 +181,7 @@ larp import-md CLAUDE.md   # one record per block, tagged by heading; re-importi
 - Recall before assuming: if a question touches past sessions, call
   `recall` first.
 - Prefer high salience (0.8+) for facts that change future decisions;
-  keep routine notes at 0.5 or below.
+  keep routine notes at 0.5 or below. Never store below 0.2: a record
+  under the salience floor is hidden from recall, `list` and the stats
+  live counts (only `get` by id still returns it).
 - Never store secrets, tokens, or credentials as memories.

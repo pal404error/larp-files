@@ -1,4 +1,4 @@
-//! `larp` CLI: append, list, dump, search, recall, compact, import, export, stats, mcp.
+//! `larp` CLI: append, remember-batch, list, dump, search, recall, compact, import, export, stats, mcp.
 //! Argument parsing is std-only. Global flag `--file <path>` may appear anywhere;
 //! default file is `memory.larp` in the current directory.
 
@@ -19,7 +19,7 @@ use larp_memory::{
     stats_text, store_record, summarise_aged, summarise_session, token_counter, tokens_report,
     top_returned_ids, train_dict, type_counts, verify_file, visible_records, Filter,
     RecallLedgerEntry, RecallOptions, Record, RecordType, RememberOutcome, TruncateMode, META_TLDR,
-    MMR_LAMBDA_DEFAULT, SUMMARY_THRESHOLD_CHARS,
+    MMR_LAMBDA_DEFAULT, SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,12 +29,13 @@ fn usage() -> &'static str {
      \n\
      commands:\n\
      \x20 append --type <fact|preference|episode|correction> [--salience <0..1>] [--ttl <secs>] [--supersedes <id>] [--tag <t>]... [--meta <k=v>]... [--tldr <text>] <text>\n\
+     \x20 remember-batch <path.json>|-\n\
      \x20 list [--limit <n>] [--cursor <id>]\n\
      \x20 dump\n\
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
      \x20 summarise-session [--tag <t>] [--since <unix-ts>]\n\
      \x20 summarise-aged\n\
      \x20 extract-preferences [--tag <t>]\n\
@@ -276,6 +277,118 @@ fn main() -> ExitCode {
     }
 }
 
+/// Store one record the way `append` does and return the one-line
+/// outcome (`appended #<id>`, `already stored #<id>`, `merged #<old>
+/// into #<new>`). Shared by `append` and `remember-batch` (#60) so a
+/// batch record goes through the same path as a single append.
+fn store_one(file: &Path, mut record: Record, supersedes: u64) -> Result<String, String> {
+    // #50: a long episode earns a warning on stderr, not a rejection
+    // — stdout stays exactly `appended #<id>`.
+    if let Some(w) = long_episode_warning(record.rtype, &record.text) {
+        eprintln!("{w}");
+    }
+    // A supersedes target must actually exist; that check needs a
+    // read. With no explicit --supersedes, the store entry point
+    // reads the file itself: duplicates are not stored twice, and a
+    // near-duplicate in the merge band [0.95, 1.0) is merged instead
+    // (#21/#22).
+    if supersedes != 0 {
+        let data = read_file(file)?;
+        if !data.records.iter().any(|r| r.id == supersedes) {
+            return Err(format!("no such record #{supersedes}"));
+        }
+        record.supersedes = supersedes;
+        let id = append_record(file, record)?;
+        return Ok(format!("appended #{id}"));
+    }
+    match store_record(file, record)? {
+        RememberOutcome::Stored(id) => Ok(format!("appended #{id}")),
+        RememberOutcome::AlreadyStored(id) => Ok(format!("already stored #{id}")),
+        RememberOutcome::Merged { new_id, old_id } => {
+            Ok(format!("merged #{old_id} into #{new_id}"))
+        }
+    }
+}
+
+/// One element of a `remember-batch` JSON array (#60): the same
+/// fields `remember` takes (`text`, `type`, `salience`, `ttl_secs`,
+/// `supersedes`, `tags`, `meta`, `tldr`), with the same defaults and
+/// the same rejections (missing/empty text, unknown type, wrong-typed
+/// or non-finite salience, missing supersedes target is caught later
+/// by [`store_one`]).
+fn batch_record(item: &serde_json::Value) -> Result<(Record, u64), String> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| "record must be an object".to_string())?;
+    let text = obj
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "remember needs a text argument".to_string())?;
+    if text.trim().is_empty() {
+        return Err("remember needs non-empty text".to_string());
+    }
+    let rtype = match obj.get("type") {
+        None | Some(serde_json::Value::Null) => RecordType::Fact,
+        Some(v) => match v.as_str().and_then(RecordType::parse) {
+            Some(t) => t,
+            None => {
+                return Err(format!(
+                    "unknown type {v}: expected fact, preference, episode or correction"
+                ))
+            }
+        },
+    };
+    let salience = match obj.get("salience") {
+        None | Some(serde_json::Value::Null) => 0.5,
+        Some(v) => v.as_f64().ok_or_else(|| format!("invalid salience: {v}"))? as f32,
+    };
+    if !salience.is_finite() {
+        return Err("salience must be finite".to_string());
+    }
+    // No ttl_secs given: episodes expire after 30 days by default
+    // (#71); an explicit ttl_secs (including 0, "never") overrides.
+    let ttl = match obj.get("ttl_secs") {
+        Some(v) if !v.is_null() => v.as_i64().ok_or_else(|| format!("invalid ttl_secs: {v}"))?,
+        _ => default_ttl(rtype),
+    };
+    let supersedes = match obj.get("supersedes") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("invalid supersedes: {v}"))?,
+    };
+    let tags: Vec<String> = obj
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut meta: Vec<(String, String)> = obj
+        .get("meta")
+        .and_then(|v| v.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    // #46: an explicit TL;DR is stored verbatim (it wins over the
+    // auto-computed one at recall time).
+    if let Some(v) = obj.get("tldr") {
+        if !v.is_null() {
+            let t = v.as_str().ok_or_else(|| format!("invalid tldr: {v}"))?;
+            meta.push((META_TLDR.to_string(), t.to_string()));
+        }
+    }
+    let mut record = Record::new(rtype, salience, ttl, text.to_string());
+    record.tags = tags;
+    record.meta = meta;
+    Ok((record, supersedes))
+}
+
 fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
     match cmd {
         "append" => {
@@ -336,37 +449,43 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             if text.trim().is_empty() {
                 return Err("append needs text".to_string());
             }
-            // #50: a long episode earns a warning on stderr, not a
-            // rejection — stdout stays exactly `appended #<id>`.
-            if let Some(w) = long_episode_warning(rtype, &text) {
-                eprintln!("{w}");
-            }
-            // A supersedes target must actually exist; that check
-            // needs a read. With no explicit --supersedes, the store
-            // entry point reads the file itself: duplicates are not
-            // stored twice, and a near-duplicate in the merge band
-            // [0.95, 1.0) is merged instead (#21/#22).
-            if supersedes != 0 {
-                let data = read_file(file)?;
-                if !data.records.iter().any(|r| r.id == supersedes) {
-                    return Err(format!("no such record #{supersedes}"));
-                }
-                let mut record = Record::new(rtype, salience, ttl, text);
-                record.supersedes = supersedes;
-                record.tags = tags;
-                record.meta = meta;
-                let id = append_record(file, record)?;
-                println!("appended #{id}");
-                return Ok(());
-            }
             let mut record = Record::new(rtype, salience, ttl, text);
             record.tags = tags;
             record.meta = meta;
-            match store_record(file, record)? {
-                RememberOutcome::Stored(id) => println!("appended #{id}"),
-                RememberOutcome::AlreadyStored(id) => println!("already stored #{id}"),
-                RememberOutcome::Merged { new_id, old_id } => {
-                    println!("merged #{old_id} into #{new_id}")
+            println!("{}", store_one(file, record, supersedes)?);
+            Ok(())
+        }
+        "remember-batch" => {
+            // #60: CLI parity for the MCP `remember_batch` tool — one
+            // JSON array of records from a file, or `-` for stdin (the
+            // file is the primary form, mirroring `import`). One
+            // outcome line per record; a bad entry fails that entry
+            // only, never the batch.
+            let Some(src) = rest.first() else {
+                return Err("remember-batch needs a path (or - for stdin)".to_string());
+            };
+            let input = if src == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                buf
+            } else {
+                std::fs::read_to_string(src).map_err(|e| e.to_string())?
+            };
+            let list: Vec<serde_json::Value> = serde_json::from_str(&input)
+                .map_err(|e| format!("remember-batch needs a JSON array of records: {e}"))?;
+            if list.is_empty() {
+                return Err("remember-batch needs a non-empty JSON array".to_string());
+            }
+            for item in &list {
+                match batch_record(item) {
+                    Ok((record, supersedes)) => match store_one(file, record, supersedes) {
+                        Ok(line) => println!("{line}"),
+                        Err(reason) => println!("error: {reason}"),
+                    },
+                    Err(reason) => println!("error: {reason}"),
                 }
             }
             Ok(())
@@ -583,6 +702,17 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 chunk: has_flag(rest, "--chunk"),
                 pin_ids,
             };
+            // #51/#53: session-start mode. A session opens with
+            // preferences + corrections only — episodes are for "what
+            // happened", not for "hello" — and a 500-token budget,
+            // not the query-adaptive one. An explicit --type or an
+            // explicit budget (--max-tokens / --budget) wins over
+            // both defaults.
+            let session_start = has_flag(rest, "--session-start");
+            let mut opts = opts;
+            if session_start && opts.filter.types.is_empty() {
+                opts.filter.types = vec![RecordType::Preference, RecordType::Correction];
+            }
             let dry_run = has_flag(rest, "--dry-run");
             // #47: CLI recall is summary-first by default (the MCP half
             // was #55); `--full` prints whole records, as before.
@@ -616,11 +746,16 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--pin-top",
                     "--full",
                     "--qa-cache",
+                    "--session-start",
                 ],
             );
-            let max_tokens = preset
-                .or(explicit_max_tokens)
-                .unwrap_or_else(|| adaptive_budget(&query));
+            let max_tokens = preset.or(explicit_max_tokens).unwrap_or_else(|| {
+                if session_start {
+                    SESSION_START_BUDGET
+                } else {
+                    adaptive_budget(&query)
+                }
+            });
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");

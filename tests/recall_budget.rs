@@ -361,15 +361,17 @@ fn cli_tally_uses_exact_count_when_model_present() {
 
 #[test]
 fn score_floor_drops_the_tail_even_with_budget_left() {
-    // #5: saliences 0.9 / 0.5 / 0.1, budget 10000. The scores are
+    // #5: saliences 0.9 / 0.5 / 0.2, budget 10000. The scores are
     // BM25 x salience x the fact's 1.25x per-type multiplier (#18): one
     // shared term in 3 two-word docs scores 0.1335, so the records
-    // score 0.150 / 0.083 / 0.017 — a floor of 0.09 keeps only the
-    // first. Without the flag all three are picked.
+    // score 0.150 / 0.083 / 0.033 — a floor of 0.09 keeps only the
+    // first. Without the flag all three are picked. (The lowest
+    // salience is 0.2, the #54 floor: below that a record is hidden
+    // from recall entirely.)
     let f = tmpfile("floor");
     append_record(&f, rec(RecordType::Fact, "rust alpha", 0.9)).unwrap();
     append_record(&f, rec(RecordType::Fact, "rust beta", 0.5)).unwrap();
-    append_record(&f, rec(RecordType::Fact, "rust gamma", 0.1)).unwrap();
+    append_record(&f, rec(RecordType::Fact, "rust gamma", 0.2)).unwrap();
     let data = read_file(&f).unwrap();
     let (all, _) = recall_with(
         &data.records,
@@ -648,9 +650,13 @@ fn prune_drops_fully_covered_tail_and_keeps_sole_cover() {
     let f = tmpfile("prune-keep");
     append_record(&f, rec(RecordType::Fact, "rust programming alpha", 0.9)).unwrap();
     append_record(&f, rec(RecordType::Fact, "rust programming beta", 0.85)).unwrap();
-    // Salience 0.1 keeps this record last despite gamma's rare-term
-    // BM25 boost (see the arithmetic in the test: 1.248 x 0.1 < 0.227).
-    append_record(&f, rec(RecordType::Fact, "rust programming gamma", 0.1)).unwrap();
+    // Salience 0.2 is the #54 floor — the lowest visible salience — and
+    // at 0.2 the rare-term BM25 boost would put the gamma record
+    // first (measured: 0.312 vs 0.300 for alpha). The filler words
+    // drag its BM25 down through length normalisation, so it ranks
+    // last (0.292 vs 0.384 for beta) while staying visible. The tail
+    // is the only cover for "gamma": it is kept.
+    append_record(&f, rec(RecordType::Fact, "rust programming gamma gamma filler words here to make this record longer than the others and lower its BM25", 0.2)).unwrap();
     let data = read_file(&f).unwrap();
     let (plain, _) = recall_with(
         &data.records,
@@ -717,6 +723,85 @@ fn mcp_full_recall_uses_rank_scaled_caps() {
         "{}",
         out[0]
     );
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+// ---------- #51/#53 session-start recall ----------
+
+fn session_seed(f: &Path) {
+    append_record(f, rec(RecordType::Preference, "prefers rust", 0.9)).unwrap();
+    append_record(f, rec(RecordType::Correction, "rust is the language", 0.9)).unwrap();
+    append_record(f, rec(RecordType::Fact, "rust was released in 2010", 0.9)).unwrap();
+    append_record(
+        f,
+        rec(RecordType::Episode, "debugged rust all afternoon", 0.9),
+    )
+    .unwrap();
+}
+
+#[test]
+fn session_start_recall_returns_only_preferences_and_corrections_on_500_tokens() {
+    // #51/#53: a session-start recall is preferences + corrections
+    // only, on a 500-token budget — episodes are for "what
+    // happened", not for "hello".
+    let f = tmpfile("session-start");
+    session_seed(&f);
+    let (ok, out) = cli(&f, &["recall", "--session-start", "rust"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("prefers rust"), "{out}");
+    assert!(out.contains("rust is the language"), "{out}");
+    assert!(!out.contains("released in 2010"), "{out}");
+    assert!(!out.contains("debugged rust"), "{out}");
+    assert!(out.contains("/ 500, 2 records"), "{out}");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn session_start_explicit_type_and_budget_win() {
+    // #51/#53: an explicit --type or an explicit budget wins over
+    // the session-start defaults.
+    let f = tmpfile("session-start-wins");
+    session_seed(&f);
+    let (ok, out) = cli(
+        &f,
+        &["recall", "--session-start", "--type", "episode", "rust"],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("debugged rust"), "{out}");
+    assert!(!out.contains("prefers rust"), "{out}");
+    assert!(out.contains("/ 500, 1 records"), "{out}");
+    let (ok, out) = cli(
+        &f,
+        &["recall", "--session-start", "--max-tokens", "300", "rust"],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("/ 300, 2 records"), "{out}");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn plain_recall_budget_still_adapts_without_session_start() {
+    // #53: without --session-start nothing changes — the
+    // query-adaptive budget from #6 still applies (a >10-word query
+    // budgets 2000, and all four types come back).
+    let f = tmpfile("session-start-plain");
+    session_seed(&f);
+    let (ok, out) = cli(
+        &f,
+        &[
+            "recall",
+            "what is the rust programming language history and borrow checker story",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("prefers rust"), "{out}");
+    assert!(out.contains("rust is the language"), "{out}");
+    assert!(out.contains("released in 2010"), "{out}");
+    assert!(out.contains("debugged rust"), "{out}");
+    assert!(out.contains("/ 2000, 4 records"), "{out}");
     let _ = std::fs::remove_file(&f);
     let _ = std::fs::remove_file(ledger_file(&f));
 }

@@ -426,6 +426,67 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   288B in their own frames vs 34B compressed together (54B of payload
   text) — an 8.5× overhead on marker bytes, small in absolute terms.
 
+- **Session-start recall (#51):** `larp recall --session-start` and
+  MCP `recall` with `session_start: true` restrict the recall to
+  types preference + correction — episodes are for "what happened",
+  not for "hello". An explicit `--type` / `types` wins over the
+  default. Documented in the skill doc as the recall to call at
+  session start.
+- **Lazy session start (#52): DOCS-ONLY, by nature.** There is no code
+  change: the server cannot know whether the first user message needs
+  memory, so the decision lives with the calling agent. The skill doc
+  now says it explicitly — do not recall at session start by default;
+  recall only when the first user message touches past sessions, and
+  then use the session-start mode from #51.
+- **Minimal session-start budget (#53):** a session-start recall
+  budgets 500 tokens (`SESSION_START_BUDGET`), not the query-adaptive
+  budget, unless the caller passes an explicit `--max-tokens` /
+  `max_tokens` or `--budget` (which wins). A plain recall is
+  unaffected — the query-adaptive budget from #6 still applies.
+- **Salience floor (#54):** records below salience 0.2 are hidden from
+  every surface that shows memories — recall ranking, `list`, and the
+  stats live counts all read `visible_records`, so the floor lives
+  there (`SALIENCE_FLOOR`). `stats` gains a `below_salience_floor: N`
+  line so the exclusion is visible, and `superseded_or_expired` no
+  longer counts below-floor records. `get` by explicit id still
+  returns a below-floor record (explicit fetch, same precedent as
+  forget markers), with no superseded/expired marker — it is neither.
+  Superseded records were verified already excluded from `list` and
+  stats live counts (v1.5.0's `live_records`); no fix was needed there.
+  Side effects, all consistent with "hidden everywhere": the floor
+  also hides below-floor records from remember-time dedup, cluster
+  finding, aged summarisation, session summarisation and preference
+  extraction (they read `visible_records` too), and the QA cache now
+  checks visibility, not just liveness, so a cached answer can never
+  resurface a hidden record. Three existing tests that used salience
+  0.1 as a *visible* low record were updated to the 0.2 floor (their
+  intent is unchanged); a NaN-salience record on disk is now hidden
+  from recall instead of scoring 0 and sorting last. `verify` and
+  `export --live` still count by liveness, not visibility — they are
+  integrity/dump paths, not memory surfaces.
+- **Stats without the record dump (#57): AUDIT + test, no violation
+  found.** Every counts-only path was audited — MCP `stats`, CLI
+  `stats`, `tokens`, `dedup --dry-run`, `sleep`, `dedup --compact`,
+  `compact` — and none prints record text: they return counts, ids
+  and token estimates only. (`larp tokens` prints the top-5 recall
+  *queries*, truncated to 40 characters — the caller's own query
+  strings, not record text.) The audit is pinned by
+  `counts_only_paths_never_print_record_text`, which seeds records
+  with distinctive marker strings, calls each counts-only path, and
+  asserts no marker appears. `list`, `get`, `dump` and `export` do
+  print record text by design and are not counts-only paths.
+- **Batch remember (#60):** new MCP tool `remember_batch` — one call
+  for N records (`records`: array of the same fields `remember`
+  takes). Each record goes through the same shared remember path as a
+  single remember (normalisation, dedup, auto-merge, episode TTL,
+  lead/TL;DR — the single `remember` arm was factored into a shared
+  `do_remember` helper, behaviour unchanged), and the reply is one
+  line per record (`stored #<id>` / `already stored as #<id>` /
+  `merged #<old> into #<new>` / `error: <reason>` — a bad entry fails
+  that entry, not the batch). CLI parity: `larp remember-batch
+  <path.json>|-` reads a JSON array from a file (primary) or stdin
+  (`-`), same per-record outcomes on stdout.
+
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
 

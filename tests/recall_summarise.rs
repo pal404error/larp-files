@@ -300,18 +300,21 @@ fn summarise_aged_replaces_only_old_low_salience_episodes() {
         0.9,
         100,
     );
-    // Recent + low salience 0.1 -> effective 0.1 but not old: untouched.
+    // Recent + low salience 0.2 -> effective 0.2 but not old: untouched.
+    // (0.2 is the #54 floor: below it a record is hidden from
+    // `visible_records` entirely, so the "untouched" records here sit
+    // exactly at the floor.)
     aged_episode(
         &f,
         "Recent low episode opened the quarter. Recent low episode continued.",
-        0.1,
+        0.2,
         0,
     );
     // Old low-salience FACT: not an episode, untouched.
     let mut fact = rec(
         RecordType::Fact,
         "Old low fact about the pricing page. Old low fact continued.",
-        0.1,
+        0.2,
     );
     fact.timestamp = now_unix() - 100 * 86_400;
     append_record(&f, fact).unwrap();

@@ -380,7 +380,9 @@ fn nan_salience_rejected_and_recall_survives() {
     bad.salience = f32::NAN;
     assert!(append_record(&f, bad).is_err());
     // A NaN record already on disk (old file, hand edit) must not crash
-    // recall: it scores 0 and sorts last.
+    // recall: NaN compares false against the salience floor (#54), so
+    // it is hidden from recall entirely instead of scoring 0 and
+    // sorting last.
     let mut good = rec("good memory about rust", 0.9);
     good.id = 1;
     let mut nan_rec = rec("nan memory", 0.5);
@@ -389,7 +391,7 @@ fn nan_salience_rejected_and_recall_survives() {
     larp_memory::write_file(&f, &[good, nan_rec]).unwrap();
     let data = read_file(&f).unwrap();
     let (picked, _) = recall(&data.records, "", 2000, now_unix());
-    assert_eq!(picked.len(), 2);
+    assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].record.text, "good memory about rust");
     let hits = search(&data.records, "rust", now_unix());
     assert_eq!(hits.len(), 1);
@@ -1435,5 +1437,162 @@ fn invalid_cli_and_mcp_arguments_are_rejected() {
     assert_eq!(replies[1]["result"]["isError"], true);
     assert!(replies[2]["result"]["isError"].is_null());
     assert_eq!(read_file(&f).unwrap().records.len(), 2);
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn mcp_remember_batch_and_session_start() {
+    // #60: one MCP call stores N records, one outcome line each; a
+    // bad entry fails that entry, not the batch. #51/#53: a
+    // session-start recall is preferences + corrections only on a
+    // 500-token budget, unless the caller passes explicit types or
+    // an explicit budget.
+    let f = tmpfile("mcp-batch");
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let mut child = Command::new(bin)
+        .arg("--file")
+        .arg(&f)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_batch\",\"arguments\":{\"records\":[{\"text\":\"mcp batch one rust\",\"type\":\"fact\",\"salience\":0.9},{\"text\":\"mcp batch one rust\",\"type\":\"fact\",\"salience\":0.9},{\"text\":\"\",\"type\":\"fact\"},{\"text\":\"mcp batch pref rust\",\"type\":\"preference\",\"salience\":0.9},{\"text\":\"mcp batch ep rust\",\"type\":\"episode\",\"salience\":0.9}]}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"rust\",\"session_start\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"rust\",\"session_start\":true,\"max_tokens\":300}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"rust\",\"session_start\":true,\"types\":[\"episode\"]}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"rust\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n",
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Notifications get no reply: 7 responses, ids 1..7.
+    assert_eq!(lines.len(), 7);
+    let tool_text = |i: usize| {
+        lines[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        tool_text(1),
+        "stored #1\nalready stored as #1\nerror: remember needs non-empty text\nstored #2\nstored #3"
+    );
+    let ss = tool_text(2);
+    assert!(ss.contains("mcp batch pref rust"), "{ss}");
+    assert!(!ss.contains("batch one"), "{ss}");
+    assert!(!ss.contains("batch ep"), "{ss}");
+    assert!(ss.contains("/ 500, 1 records"), "{ss}");
+    assert!(tool_text(3).contains("/ 300, 1 records"));
+    let ep = tool_text(4);
+    assert!(ep.contains("mcp batch ep rust"), "{ep}");
+    assert!(!ep.contains("batch pref"), "{ep}");
+    let plain = tool_text(5);
+    assert!(plain.contains("batch one"), "{plain}");
+    assert!(plain.contains("batch ep"), "{plain}");
+    assert!(plain.contains("batch pref"), "{plain}");
+    let tools = lines[6]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"remember_batch"));
+    // Exactly the new records were stored: the duplicate and the
+    // empty entry added nothing.
+    let data = read_file(&f).unwrap();
+    assert_eq!(data.records.len(), 3);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file({
+        let mut s = f.clone().into_os_string();
+        s.push(".ledger");
+        PathBuf::from(s)
+    });
+}
+
+#[test]
+fn cli_remember_batch_mixed_outcomes_from_file() {
+    // #60 CLI: a batch of 3 (one new, one duplicate, one empty)
+    // returns the right per-record outcomes and stores exactly the
+    // new one.
+    let f = tmpfile("batch-mixed");
+    append_record(&f, rec("batch seed about rust", 0.9)).unwrap();
+    let json = std::env::temp_dir().join(format!("larp-batch-{}.json", std::process::id()));
+    std::fs::write(
+        &json,
+        r#"[{"text":"batch new about rust","type":"fact","salience":0.9},{"text":"batch seed about rust","type":"fact","salience":0.9},{"text":"   ","type":"fact"}]"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let out = Command::new(bin)
+        .arg("--file")
+        .arg(&f)
+        .arg("remember-batch")
+        .arg(&json)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text, "appended #2\nalready stored #1\nerror: remember needs non-empty text\n",
+        "{text}"
+    );
+    let data = read_file(&f).unwrap();
+    assert_eq!(data.records.len(), 2);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(&json);
+}
+
+#[test]
+fn cli_remember_batch_stores_five_with_consecutive_ids_from_stdin() {
+    // #60 CLI: a batch of 5 stores all 5 with consecutive ids.
+    // Stdin form (`-`); the file form is covered by the mixed test.
+    let f = tmpfile("batch-five");
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let mut child = Command::new(bin)
+        .arg("--file")
+        .arg(&f)
+        .arg("remember-batch")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"[{"text":"batch alpha one","type":"fact","salience":0.9},{"text":"batch alpha two","type":"fact","salience":0.9},{"text":"batch alpha three","type":"preference","salience":0.8},{"text":"batch alpha four","type":"fact","salience":0.7},{"text":"batch alpha five","type":"episode","salience":0.6}]"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text, "appended #1\nappended #2\nappended #3\nappended #4\nappended #5\n",
+        "{text}"
+    );
+    let data = read_file(&f).unwrap();
+    assert_eq!(data.records.len(), 5);
+    assert_eq!(data.records[4].id, 5);
     let _ = std::fs::remove_file(&f);
 }

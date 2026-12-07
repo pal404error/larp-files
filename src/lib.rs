@@ -369,6 +369,13 @@ pub const AGED_SUMMARY_DAYS: i64 = 90;
 /// 90-day halving decay is below this is replaced by its first 1–2
 /// sentences.
 pub const AGED_SALIENCE_THRESHOLD: f64 = 0.3;
+/// Salience floor (#54): a live record below this salience is hidden
+/// from every surface that shows memories — recall ranking, `list`
+/// and the stats live counts all read [`visible_records`], so the
+/// floor lives there. 0.2 keeps routine notes (usually stored at 0.5)
+/// visible while hiding the dregs. `get` by explicit id still returns
+/// a below-floor record: an explicit fetch is not a surface scan.
+pub const SALIENCE_FLOOR: f32 = 0.2;
 /// Duplicate score at or above which a remember auto-merges instead of
 /// reporting "already stored" (#21). Exact duplicates (score 1.0)
 /// still report "already stored"; the merge band is [0.95, 1.0).
@@ -567,6 +574,12 @@ pub fn budget_preset(name: &str) -> Option<usize> {
 /// tokens), 4–10 words a normal question (1000), more than 10 a survey
 /// (2000, the old default). An explicit `--max-tokens` / `max_tokens`
 /// or `--budget` / `budget` always wins over this.
+///
+/// Session-start budget (#53): the default budget for a session-start
+/// recall — 500 tokens, not 2000. Most sessions never need more; the
+/// agent can ask for more with an explicit budget, which wins.
+pub const SESSION_START_BUDGET: usize = 500;
+
 pub fn adaptive_budget(query: &str) -> usize {
     match tokenize(query).len() {
         0..=3 => 500,
@@ -1846,10 +1859,15 @@ pub fn live_records(records: &[Record], now: i64) -> Vec<&Record> {
 /// liveness itself still counts the markers (see [`live_records`]).
 /// Merge pointers (#23/#24) are hidden the same way forget markers
 /// are: they carry no knowledge, only a pointer to the survivor.
+/// Records below the salience floor (#54, [`SALIENCE_FLOOR`]) are
+/// hidden too: a record stored under 0.2 is a dreg, not a memory
+/// worth spending recall budget on. `get` does NOT use this — an
+/// explicit id fetch still returns a below-floor record.
 pub fn visible_records(records: &[Record], now: i64) -> Vec<&Record> {
     live_records(records, now)
         .into_iter()
         .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer())
+        .filter(|r| r.salience >= SALIENCE_FLOOR)
         .collect()
 }
 
@@ -3618,13 +3636,17 @@ pub fn sleep_report_text(report: &SleepReport) -> String {
 
 /// Look up the question-answering cache (#49): the most recent ledger
 /// entry for exactly this query string, when the file has not changed
-/// since that recall and every record it returned is still live.
+/// since that recall and every record it returned is still visible.
 /// Returns the previously returned record ids, in recall order, or
 /// `None` when there is no usable cached answer (no entry, an entry
-/// from before file-stat tracking, a changed file, or a superseded
-/// id) — the caller then falls through to normal ranking. The file
-/// stat check is what makes the cross-session cache safe: any append
-/// changes the file's length/mtime and invalidates the cached answer.
+/// from before file-stat tracking, a changed file, or a superseded,
+/// expired or below-floor id) — the caller then falls through to
+/// normal ranking. The file stat check is what makes the cross-session
+/// cache safe: any append changes the file's length/mtime and
+/// invalidates the cached answer. Visibility (not just liveness) is
+/// checked so a cached answer can never resurface a record the
+/// current rules hide (#54: superseded, expired, below the salience
+/// floor).
 pub fn qa_cache_ids(path: &Path, query: &str, now: i64) -> Option<Vec<u64>> {
     let entries = read_ledger(path);
     let entry = entries.iter().rev().find(|e| e.query == query)?;
@@ -3640,11 +3662,11 @@ pub fn qa_cache_ids(path: &Path, query: &str, now: i64) -> Option<Vec<u64>> {
         return None;
     }
     let data = read_file(path).ok()?;
-    let live: HashSet<u64> = live_records(&data.records, now)
+    let visible: HashSet<u64> = visible_records(&data.records, now)
         .iter()
         .map(|r| r.id)
         .collect();
-    if !entry.record_ids.iter().all(|id| live.contains(id)) {
+    if !entry.record_ids.iter().all(|id| visible.contains(id)) {
         return None;
     }
     Some(entry.record_ids.clone())
@@ -3908,6 +3930,14 @@ pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
     // markers they carry no knowledge — they are counted on their own
     // line, not as live memories and not as superseded records.
     let pointers = all_live.iter().filter(|r| r.is_merge_pointer()).count();
+    // #54: below-floor records are live but hidden from every surface
+    // (see `visible_records`); they get their own line, not the
+    // superseded/expired bucket — they are neither superseded nor
+    // expired, just too low-salience to show.
+    let below_floor = all_live
+        .iter()
+        .filter(|r| !r.is_forget_marker() && !r.is_merge_pointer() && r.salience < SALIENCE_FLOOR)
+        .count();
     let live: Vec<&Record> = visible_records(records, now);
     let total = records.len();
     let mut by_type = [0usize; 4];
@@ -3928,11 +3958,12 @@ pub fn stats_text(records: &[Record], size: u64, now: i64) -> String {
          superseded_or_expired: {}\n\
          forget_markers: {markers}\n\
          merge_pointers: {pointers}\n\
+         below_salience_floor: {below_floor}\n\
          live_by_type: fact={} preference={} episode={} correction={}\n\
          live_tokens_est: {tokens}\n\
          live_range_ts: {range}",
         live.len(),
-        total - live.len() - markers - pointers,
+        total - live.len() - markers - pointers - below_floor,
         by_type[0],
         by_type[1],
         by_type[2],

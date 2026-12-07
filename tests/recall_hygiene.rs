@@ -781,3 +781,151 @@ fn mcp_recall_cache() {
     );
     let _ = std::fs::remove_file(&f);
 }
+
+// ---------- #54 salience floor ----------
+
+#[test]
+fn salience_floor_hides_from_recall_list_and_stats_but_not_get() {
+    // #54: below 0.2 a record is hidden from every surface that
+    // shows memories — recall ranking, `list`, stats live counts —
+    // but `get` by explicit id still returns it. A superseded record
+    // is hidden the same way (verify, not new: v1.5.0's live_records
+    // already excluded it from list and stats).
+    let f = tmpfile("floor");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "dreg below the floor about rust", 0.1),
+    )
+    .unwrap();
+    append_record(
+        &f,
+        rec(RecordType::Fact, "keeper at the floor about rust", 0.2),
+    )
+    .unwrap();
+    append_record(&f, rec(RecordType::Fact, "normal keeper about rust", 0.5)).unwrap();
+    let mut fix = Record::new(
+        RecordType::Correction,
+        0.9,
+        0,
+        "corrected keeper about rust".to_string(),
+    );
+    fix.supersedes = 3;
+    append_record(&f, fix).unwrap();
+    let data = read_file(&f).unwrap();
+    let now = now_unix();
+    // Lib level: recall ranking and visibility.
+    let (picked, _) = recall(&data.records, "rust", 1000, now);
+    let mut picked_ids: Vec<u64> = picked.iter().map(|s| s.record.id).collect();
+    picked_ids.sort_unstable();
+    assert_eq!(picked_ids, vec![2, 4], "0.1 dreg and superseded #3 hidden");
+    let visible: Vec<u64> = visible_records(&data.records, now)
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(visible, vec![2, 4]);
+    // Stats: the live counts reflect only >= 0.2 records, and the
+    // exclusion is visible on its own line — not in the
+    // superseded/expired bucket.
+    let stats = stats_text(&data.records, 0, now);
+    assert!(stats.contains("live_records: 2\n"), "{stats}");
+    assert!(stats.contains("superseded_or_expired: 1\n"), "{stats}");
+    assert!(stats.contains("below_salience_floor: 1\n"), "{stats}");
+    assert!(
+        stats.contains("live_by_type: fact=1 preference=0 episode=0 correction=1"),
+        "{stats}"
+    );
+    // CLI level: `list` and `recall` hide #1 and #3; `get #1` still
+    // returns the dreg, with no superseded/expired marker (it is
+    // neither — just below the floor).
+    let (ok, out) = cli(&f, &["list"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("#2 [fact]") && out.contains("#4 [correction]"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("#1 [fact]") && !out.contains("#3 [fact]"),
+        "{out}"
+    );
+    let (ok, out) = cli(&f, &["recall", "rust"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("keeper at the floor") && out.contains("corrected keeper"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("dreg below the floor") && !out.contains("normal keeper"),
+        "{out}"
+    );
+    let (ok, out) = cli(&f, &["get", "1"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("dreg below the floor"), "{out}");
+    assert!(!out.contains("superseded or expired"), "{out}");
+    let (ok, out) = cli(&f, &["stats"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("live_records: 2\n"), "{out}");
+    assert!(out.contains("below_salience_floor: 1\n"), "{out}");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+// ---------- #57 counts-only audit ----------
+
+#[test]
+fn counts_only_paths_never_print_record_text() {
+    // #57: audit — every path that reports counts must print counts
+    // only. Seed records with distinctive marker strings, call each
+    // counts-only path, and assert no marker appears in the output.
+    let f = tmpfile("audit");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "MARKER_ALPHA_7f3a invoice fact", 0.9),
+    )
+    .unwrap();
+    append_record(
+        &f,
+        rec(RecordType::Preference, "MARKER_BETA_7f3a prefers rust", 0.9),
+    )
+    .unwrap();
+    append_record(
+        &f,
+        rec(
+            RecordType::Episode,
+            "MARKER_GAMMA_7f3a debugged all day",
+            0.9,
+        ),
+    )
+    .unwrap();
+    // A recall first, so `tokens` has a ledger entry to report (its
+    // "by query" line prints the query, never record text).
+    let (ok, out) = cli(&f, &["recall", "invoice"]);
+    assert!(ok, "{out}");
+    let markers = ["MARKER_ALPHA_7f3a", "MARKER_BETA_7f3a", "MARKER_GAMMA_7f3a"];
+    let assert_clean = |label: &str, text: &str| {
+        for m in markers {
+            assert!(!text.contains(m), "{label} leaked {m}: {text}");
+        }
+    };
+    let (ok, out) = cli(&f, &["stats"]);
+    assert!(ok, "{out}");
+    assert_clean("stats", &out);
+    let (ok, out) = cli(&f, &["tokens"]);
+    assert!(ok, "{out}");
+    assert_clean("tokens", &out);
+    let (ok, out) = cli(&f, &["dedup", "--dry-run"]);
+    assert!(ok, "{out}");
+    assert_clean("dedup --dry-run", &out);
+    let (ok, out) = cli(&f, &["sleep"]);
+    assert!(ok, "{out}");
+    assert_clean("sleep", &out);
+    let (ok, out) = cli(&f, &["dedup", "--compact"]);
+    assert!(ok, "{out}");
+    assert_clean("dedup --compact", &out);
+    let (ok, out) = cli(&f, &["compact"]);
+    assert!(ok, "{out}");
+    assert_clean("compact", &out);
+    let replies = mcp(&f, &[r#"{"name":"stats","arguments":{}}"#]);
+    assert_clean("MCP stats", &replies[0]);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
