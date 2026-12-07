@@ -52,6 +52,54 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   `dry_run: true` show the same ranking and output as a real recall, labelled
   `(dry run — not logged)`, without writing a ledger entry and without
   touching the recall cache.
+- **Adaptive per-record cap (#1):** when a `--max-record-chars` cap is in
+  play, the cap for the record at rank r (0-based) is `cap / (r + 1)` — the
+  top record gets the full cap, the second half, the third a third. The
+  budget counts the shown length, and full-mode rendering uses the same
+  per-record cap, so what is printed matches what was budgeted.
+- **Cap by type (#2):** facts, preferences and corrections get half the
+  cap episodes get (multiplier 0.5x vs 1.0x), applied on top of the
+  rank scaling. No new flag; it rides the existing cap machinery.
+- **Value-density ranking (#3, opt-in):** `larp recall --value-density`
+  and MCP `recall` with `value_density: true` rank by score ÷ tokens
+  (flat-cap estimate) instead of raw score. Default ranking is unchanged:
+  on the semantic bench it loses hit@1 badly (2/9 vs 7/9 hybrid, any-hit@5
+  8/9 both), so it stays opt-in.
+- **Exact token counting (#4):** the recall budget now counts with the
+  bundled MiniLM tokenizer (`tokenizer.json`, same file the embedder
+  loads) instead of chars/4, when the model is available; otherwise it
+  falls back to chars/4. The ledger's `tokens_used` follows the same
+  count. Measured: chars/4 over-budgets plain English by ~12–20% and
+  under-budgets code by 47%, URLs by 40%, French by 20% and Japanese by
+  80%. Caveat: WordPiece collapses a >100-char run with no spaces to a
+  single `[UNK]`, so exact counting under-budgets pathological spaceless
+  text (a 4000-char `xxxx…` blob counts as 1 token); the chars/4 fallback
+  does not have that failure mode.
+- **Stop-early on marginal score (#5, opt-in):** `larp recall
+  --score-floor <f>` and MCP `score_floor` stop the fill before the first
+  record below the floor, even when budget remains. No floor by default.
+  The floor is on the raw score (BM25 x salience), so useful floors are
+  small (e.g. 0.05–0.5 for single-term queries).
+- **Query-adaptive budget (#6):** when no explicit budget is given, the
+  budget is inferred from the query: ≤3 words → 500 tokens, 4–10 words →
+  1000, >10 words → 2000 (the old default). An explicit `--max-tokens` /
+  `max_tokens` or `--budget` / `budget` always wins.
+- **Head+tail truncation (#7, opt-in):** `larp recall --truncate head-tail`
+  and MCP `truncate: "head-tail"` keep the first half of the cap and the
+  last half of a capped record, joined by the `… [+N…]` marker; `"head"`
+  is today's head-only behaviour. The shown length (and therefore the
+  budget) is the same either way.
+- **Budget presets (#8):** `larp recall --budget small|medium|large`
+  (500 / 2000 / 5000 tokens) and MCP `budget` with the same values. A
+  preset together with an explicit `max_tokens` is an error, not a silent
+  choice.
+- **Post-fill pruning (#10, opt-in):** `larp recall --prune` and MCP
+  `prune: true` drop the lowest-value picked record when every query term
+  it covers is also covered by another picked record (query tokenised the
+  same way as BM25; coverage is whole-word). At most one record is
+  dropped. Default-on was tried and reverted: with it on, plain recalls
+  lose records (e.g. the second of two records sharing one query term),
+  so it stays opt-in.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.

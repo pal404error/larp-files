@@ -15,7 +15,8 @@
 use larp_memory::embed::OnnxEmbedder;
 use larp_memory::sidecar::{build_index, read_sidecar, sidecar_path, Embedder};
 use larp_memory::{
-    append_record, hybrid_search, now_unix, read_file, search, vector_search, Record, RecordType,
+    append_record, hybrid_search, now_unix, read_file, recall_with, search, vector_search,
+    RecallOptions, Record, RecordType,
 };
 
 fn long_record(base: &str, repeats: usize) -> String {
@@ -170,5 +171,63 @@ fn main() {
     println!("| BM25   | {bm25_hit1}/{n} | {bm25_hit5}/{n} | {bm25_hit10}/{n} |");
     println!("| vector | {vec_hit1}/{n} | {vec_hit5}/{n} | {vec_hit10}/{n} |");
     println!("| hybrid | {hyb_hit1}/{n} | {hyb_hit5}/{n} | {hyb_hit10}/{n} |");
+    // #3 (value-density ranking): the same hybrid ranking, but the fill
+    // order is score-per-token. Budget 10,000 tokens, so the fill takes
+    // every ranked record and the numbers compare directly with the
+    // hybrid row above — only the order changes.
+    let mut plain_hit1 = 0usize;
+    let mut plain_hit5 = 0usize;
+    let mut vd_hit1 = 0usize;
+    let mut vd_hit5 = 0usize;
+    for (_, query, gold) in &queries {
+        let qv = embedder
+            .embed_chunks(query)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let (plain, _) = recall_with(
+            records,
+            query,
+            10_000,
+            &RecallOptions::default(),
+            Some(&qv),
+            Some(&sidecar),
+            now,
+        );
+        let opts_vd = RecallOptions {
+            value_density: true,
+            ..Default::default()
+        };
+        let (vd, _) = recall_with(
+            records,
+            query,
+            10_000,
+            &opts_vd,
+            Some(&qv),
+            Some(&sidecar),
+            now,
+        );
+        let top = |hits: &[larp_memory::Scored]| -> u64 {
+            hits.first().map(|s| s.record.id).unwrap_or(0)
+        };
+        let in_top = |hits: &[larp_memory::Scored], k: usize| -> bool {
+            hits.iter().take(k).any(|s| gold.contains(&s.record.id))
+        };
+        if gold.contains(&top(&plain)) {
+            plain_hit1 += 1;
+        }
+        if in_top(&plain, 5) {
+            plain_hit5 += 1;
+        }
+        if gold.contains(&top(&vd)) {
+            vd_hit1 += 1;
+        }
+        if in_top(&vd, 5) {
+            vd_hit5 += 1;
+        }
+    }
+    println!("| hybrid recall (fill order) | {plain_hit1}/{n} | {plain_hit5}/{n} |");
+    println!("| hybrid + value-density     | {vd_hit1}/{n} | {vd_hit5}/{n} |");
     let _ = std::fs::remove_dir_all(&dir);
 }

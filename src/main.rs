@@ -7,12 +7,12 @@ mod mcp;
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
 use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
 use larp_memory::{
-    append_ledger_entry, append_record, compact, create_file, default_ttl, display_tags,
-    display_text, dump_markdown, export_jsonl, find_duplicate, forget_marker,
-    hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown, read_file,
-    read_ledger, recall_with, receipt_line, repair_file, search_filtered, stats_text,
+    adaptive_budget, append_ledger_entry, append_record, budget_preset, compact, create_file,
+    default_ttl, display_tags, display_text_mode, dump_markdown, export_jsonl, find_duplicate,
+    forget_marker, hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
+    read_file, read_ledger, recall_with, receipt_line, repair_file, search_filtered, stats_text,
     tokens_report, type_counts, verify_file, visible_records, Filter, RecallLedgerEntry,
-    RecallOptions, Record, RecordType,
+    RecallOptions, Record, RecordType, TruncateMode,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +27,7 @@ fn usage() -> &'static str {
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--semantic] [--dry-run] [--max-tokens <n>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [query]\n\
+     \x20 recall [--semantic] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [query]\n\
      \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
      \x20 stats\n\
@@ -72,6 +72,19 @@ fn record_line(r: &Record, score: Option<f64>) -> String {
 
 /// [`record_line`] with the text capped at `max_chars` characters.
 fn record_line_capped(r: &Record, score: Option<f64>, max_chars: Option<usize>) -> String {
+    record_line_capped_mode(r, score, max_chars, TruncateMode::Head)
+}
+
+/// [`record_line_capped`] with an explicit cut mode (#7). Callers that
+/// render a picked record pass the record's own `cap_chars` (the
+/// rank- and type-scaled cap the budget used), so what is printed
+/// matches what was budgeted.
+fn record_line_capped_mode(
+    r: &Record,
+    score: Option<f64>,
+    max_chars: Option<usize>,
+    mode: TruncateMode,
+) -> String {
     let score_part = match score {
         Some(s) => format!(" score={s:.3}"),
         None => String::new(),
@@ -84,7 +97,7 @@ fn record_line_capped(r: &Record, score: Option<f64>, max_chars: Option<usize>) 
         score_part,
         r.salience,
         r.timestamp,
-        display_text(r, max_chars),
+        display_text_mode(r, max_chars, mode),
         display_tags(&r.tags)
     )
 }
@@ -411,24 +424,80 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             Ok(())
         }
         "recall" => {
-            let max_tokens: usize = parse_flag(rest, "--max-tokens", 2000)?;
+            // #8/#6: an explicit --budget or --max-tokens wins; otherwise
+            // the budget adapts to the query length. --budget together
+            // with --max-tokens is an error (say so, don't silently
+            // pick one).
+            let budget_arg = flag_value(rest, "--budget");
+            let max_tokens_arg = flag_value(rest, "--max-tokens");
+            if budget_arg.is_some() && max_tokens_arg.is_some() {
+                return Err(
+                    "--budget cannot be combined with --max-tokens (give one budget)".to_string(),
+                );
+            }
+            let preset = match &budget_arg {
+                Some(b) => Some(budget_preset(b).ok_or_else(|| {
+                    format!("unknown --budget '{b}' (expected small, medium or large)")
+                })?),
+                None => None,
+            };
+            let explicit_max_tokens: Option<usize> = match max_tokens_arg {
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid value for --max-tokens: '{v}'"))?,
+                ),
+                None => None,
+            };
             // 0 (the default) means no cap.
             let cap: usize = parse_flag(rest, "--max-record-chars", 0)?;
             let max_record_chars = (cap > 0).then_some(cap);
+            let truncate = match flag_value(rest, "--truncate") {
+                Some(t) => TruncateMode::parse(&t).ok_or_else(|| {
+                    format!("unknown --truncate '{t}' (expected head or head-tail)")
+                })?,
+                None => TruncateMode::Head,
+            };
+            let score_floor = match flag_value(rest, "--score-floor") {
+                Some(v) => {
+                    let f: f64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid value for --score-floor: '{v}'"))?;
+                    if !f.is_finite() {
+                        return Err("--score-floor must be a finite number".to_string());
+                    }
+                    Some(f)
+                }
+                None => None,
+            };
             let opts = RecallOptions {
                 filter: Filter {
                     tag: flag_value(rest, "--tag"),
                     types: parse_types(rest)?,
                 },
                 max_record_chars,
+                value_density: has_flag(rest, "--value-density"),
+                score_floor,
+                truncate,
+                prune: has_flag(rest, "--prune"),
             };
             let semantic = has_flag(rest, "--semantic");
             let dry_run = has_flag(rest, "--dry-run");
             let query = query_words(
                 rest,
-                &["--max-tokens", "--tag", "--type", "--max-record-chars"],
-                &["--semantic", "--dry-run"],
+                &[
+                    "--max-tokens",
+                    "--tag",
+                    "--type",
+                    "--max-record-chars",
+                    "--score-floor",
+                    "--truncate",
+                    "--budget",
+                ],
+                &["--semantic", "--dry-run", "--value-density", "--prune"],
             );
+            let max_tokens = preset
+                .or(explicit_max_tokens)
+                .unwrap_or_else(|| adaptive_budget(&query));
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
@@ -449,7 +518,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             for s in &picked {
                 println!(
                     "{}",
-                    record_line_capped(s.record, Some(s.score), opts.max_record_chars)
+                    record_line_capped_mode(s.record, Some(s.score), s.cap_chars, opts.truncate)
                 );
             }
             // #94: every recall ends with a receipt — tokens spent, the

@@ -318,6 +318,168 @@ pub fn forget_marker(id: u64) -> Record {
     r
 }
 
+/// How a capped record is cut (#7): `Head` keeps only the opening
+/// (the behaviour since v1.5.0); `HeadTail` keeps the first half of the
+/// cap and the last half, joined by the `… [+N…]` marker — the middle
+/// is usually filler and the ending often holds the conclusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TruncateMode {
+    #[default]
+    Head,
+    HeadTail,
+}
+
+impl TruncateMode {
+    /// Parse `head` / `head-tail` (CLI `--truncate`, MCP `truncate`).
+    pub fn parse(s: &str) -> Option<TruncateMode> {
+        match s {
+            "head" => Some(TruncateMode::Head),
+            "head-tail" => Some(TruncateMode::HeadTail),
+            _ => None,
+        }
+    }
+}
+
+/// Per-type cap multiplier (#2): facts, preferences and corrections
+/// are usually a sentence or two and get half the room; episodes are
+/// the budget hogs and the ones that need the room, so they keep the
+/// full cap.
+pub fn type_cap_multiplier(rtype: RecordType) -> f64 {
+    match rtype {
+        RecordType::Episode => 1.0,
+        _ => 0.5,
+    }
+}
+
+/// The cap that actually applies to one record (#1, #2): the base cap
+/// scaled by the record's type multiplier, then divided by its rank
+/// (0-based, best first), so the top record gets the full cap, the
+/// second half, the third a third… `None` stays uncapped. Floored at
+/// 1 character so a deep tail record still shows something.
+pub fn effective_cap(base: Option<usize>, rank: usize, rtype: RecordType) -> Option<usize> {
+    base.map(|cap| {
+        ((cap as f64 * type_cap_multiplier(rtype)) / (rank + 1) as f64)
+            .floor()
+            .max(1.0) as usize
+    })
+}
+
+/// Rough token estimate for budgeting: ~4 chars per token. Kept as the
+/// fallback when the real tokenizer is unavailable (#4).
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4) + 1
+}
+
+/// Exact token counting via the bundled MiniLM tokenizer (#4).
+/// `est_tokens()` is chars/4 — a rough estimate that over/under-budgets
+/// by ~20–30% on code, URLs and non-English text. This counter counts
+/// for real with the same `tokenizer.json` the embedder loads
+/// (`resolve_model_dir` / the model cache); it never downloads
+/// anything, and never fails: a missing or unparsable `tokenizer.json`
+/// means the counter falls back to [`estimate_tokens`] and
+/// [`TokenCounter::exact`] returns `None`.
+pub struct TokenCounter {
+    tokenizer: Option<tokenizers::Tokenizer>,
+}
+
+impl TokenCounter {
+    /// Load the tokenizer from `dir/tokenizer.json`. Never fails (see
+    /// the struct docs).
+    pub fn from_dir(dir: &Path) -> TokenCounter {
+        let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .ok()
+            .map(|mut t| {
+                // The Xenova tokenizer.json ships with padding/truncation
+                // to 128 (the embedder disables both on load); without
+                // this every input counts as 128 tokens.
+                let _ = t.with_truncation(None);
+                let _ = t.with_padding(None);
+                t
+            });
+        TokenCounter { tokenizer }
+    }
+
+    /// Load from the resolved model dir (`$LARP_MODEL_DIR`, else the
+    /// cache dir — see `embed::model_dir`). Same never-fails rule.
+    pub fn from_model_dir() -> TokenCounter {
+        Self::from_dir(&crate::embed::model_dir())
+    }
+
+    /// True when the real tokenizer loaded (exact counts available).
+    pub fn is_exact(&self) -> bool {
+        self.tokenizer.is_some()
+    }
+
+    /// Exact token count of `text`, or `None` when no tokenizer is
+    /// available. Counts content tokens only (no CLS/SEP pair).
+    pub fn exact(&self, text: &str) -> Option<usize> {
+        self.tokenizer
+            .as_ref()
+            .and_then(|t| t.encode(text, false).ok().map(|e| e.len()))
+    }
+
+    /// Tokens for budgeting: the exact count when available, else the
+    /// chars/4 estimate. The +1 covers the record-line wrapper
+    /// (`#id [type] score=…`), the same fudge `Record::est_tokens`
+    /// has always carried.
+    pub fn count(&self, text: &str) -> usize {
+        match self.exact(text) {
+            Some(n) => n + 1,
+            None => estimate_tokens(text),
+        }
+    }
+
+    /// Tokens of a bare line (no wrapper fudge): exact when available,
+    /// else chars/4. Used for MCP summary lines, whose old formula was
+    /// exactly chars/4.
+    pub fn count_plain(&self, text: &str) -> usize {
+        match self.exact(text) {
+            Some(n) => n,
+            None => text.chars().count().div_ceil(4),
+        }
+    }
+}
+
+/// Process-wide token counter (#4): the tokenizer is loaded once from
+/// the model dir on first use (a few MB of JSON; a missing model dir
+/// means the fallback). `tokenizers::Tokenizer` is `Send + Sync`, so a
+/// plain `OnceLock` works.
+static TOKEN_COUNTER: std::sync::OnceLock<TokenCounter> = std::sync::OnceLock::new();
+
+/// The shared counter the recall budget path uses.
+pub fn token_counter() -> &'static TokenCounter {
+    TOKEN_COUNTER.get_or_init(TokenCounter::from_model_dir)
+}
+
+/// Recall budget presets (#8): small=500, medium=2000 (the old
+/// default), large=5000.
+pub const BUDGET_SMALL: usize = 500;
+pub const BUDGET_MEDIUM: usize = 2000;
+pub const BUDGET_LARGE: usize = 5000;
+
+/// Parse a `--budget` / `budget` preset name.
+pub fn budget_preset(name: &str) -> Option<usize> {
+    match name {
+        "small" => Some(BUDGET_SMALL),
+        "medium" => Some(BUDGET_MEDIUM),
+        "large" => Some(BUDGET_LARGE),
+        _ => None,
+    }
+}
+
+/// Query-adaptive budget (#6): when the caller gives no explicit
+/// budget, the query's length decides — ≤3 words is a lookup (500
+/// tokens), 4–10 words a normal question (1000), more than 10 a survey
+/// (2000, the old default). An explicit `--max-tokens` / `max_tokens`
+/// or `--budget` / `budget` always wins over this.
+pub fn adaptive_budget(query: &str) -> usize {
+    match tokenize(query).len() {
+        0..=3 => 500,
+        4..=10 => 1000,
+        _ => 2000,
+    }
+}
+
 /// Record text for display, escaped (see [`escape_display`]) and, when
 /// `max_chars` is set and the text is longer, cut at a character boundary
 /// with a short marker saying how much was left out (`… [+N…]`, #9).
@@ -325,12 +487,36 @@ pub fn forget_marker(id: u64) -> Record {
 /// carries `#<id>`, and the skill doc says once to read the rest with
 /// `larp get <id>`.
 pub fn display_text(r: &Record, max_chars: Option<usize>) -> String {
+    display_text_mode(r, max_chars, TruncateMode::Head)
+}
+
+/// [`display_text`] with an explicit cut mode (#7). `Head` is
+/// [`display_text`]; `HeadTail` keeps the first half of the cap and the
+/// last half, joined by the `… [+N…]` marker in the middle, so a capped
+/// record shows its opening and its ending. Either way the shown text
+/// is `cap` characters plus the marker, so the budget
+/// ([`Record::est_tokens_capped`]) is the same for both modes.
+pub fn display_text_mode(r: &Record, max_chars: Option<usize>, mode: TruncateMode) -> String {
     let n = r.text.chars().count();
     match max_chars {
-        Some(cap) if n > cap => {
-            let head: String = r.text.chars().take(cap).collect();
-            format!("{}… [+{}…]", escape_display(head.trim_end()), n - cap)
-        }
+        Some(cap) if n > cap => match mode {
+            TruncateMode::Head => {
+                let head: String = r.text.chars().take(cap).collect();
+                format!("{}… [+{}…]", escape_display(head.trim_end()), n - cap)
+            }
+            TruncateMode::HeadTail => {
+                let head_n = cap / 2;
+                let tail_n = cap - head_n;
+                let head: String = r.text.chars().take(head_n).collect();
+                let tail: String = r.text.chars().skip(n - tail_n).collect();
+                format!(
+                    "{}… [+{}…]{}",
+                    escape_display(head.trim_end()),
+                    n - cap,
+                    escape_display(tail.trim_start())
+                )
+            }
+        },
         _ => escape_display(&r.text),
     }
 }
@@ -1137,7 +1323,25 @@ pub struct RecallOptions {
     /// Show at most this many characters of each record (the rest is
     /// replaced by a marker, see [`display_text`]) and budget tokens for
     /// the capped length, so one long record cannot use the whole budget.
+    /// The cap each record actually gets is rank- and type-scaled
+    /// (see [`effective_cap`]).
     pub max_record_chars: Option<usize>,
+    /// Rank by score ÷ tokens instead of raw score (#3, opt-in). The
+    /// denominator is the flat-cap estimate; the rank-scaled cap (#1)
+    /// depends on the final rank, so it cannot feed the sort.
+    pub value_density: bool,
+    /// Stop filling before the first record below this score (#5,
+    /// opt-in; `None` means no floor, today's behaviour). Records are
+    /// ranked, so everything after the first below-floor record is
+    /// below it too.
+    pub score_floor: Option<f64>,
+    /// How a capped record is cut (#7); `Head` is today's behaviour.
+    pub truncate: TruncateMode,
+    /// Drop a picked tail record whose query terms are all covered by
+    /// higher picked records (#10, opt-in). Default-on was tried and
+    /// reverted: with it on, a plain two-record recall for one shared
+    /// term loses its second record, so the flag stays opt-in.
+    pub prune: bool,
 }
 
 // ---------- Ranking: whole-word BM25 + salience + type-based decay ----------
@@ -1209,6 +1413,13 @@ fn salience_for_score(r: &Record) -> f64 {
 pub struct Scored<'a> {
     pub record: &'a Record,
     pub score: f64,
+    /// The cap that applied to this record in the recall that picked it
+    /// (#1/#2: rank- and type-scaled); `None` when uncapped, or when
+    /// this score came from `search` rather than a budget fill.
+    pub cap_chars: Option<usize>,
+    /// Tokens budgeted for the text as shown (see [`display_text`]
+    /// at `cap_chars`); 0 when not filled.
+    pub cost_tokens: usize,
 }
 
 fn search_impl<'a>(
@@ -1235,6 +1446,8 @@ fn search_impl<'a>(
             .map(|r| Scored {
                 record: r,
                 score: salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                cap_chars: None,
+                cost_tokens: 0,
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -1297,7 +1510,12 @@ fn search_impl<'a>(
         }
         let score = bm * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now);
         if score > 0.0 {
-            out.push(Scored { record: r, score });
+            out.push(Scored {
+                record: r,
+                score,
+                cap_chars: None,
+                cost_tokens: 0,
+            });
         }
     }
     // total_cmp: NaN can never appear (salience sanitized, BM25 finite),
@@ -1333,22 +1551,87 @@ pub fn search_tagged<'a>(
 }
 
 /// Greedy budget fill: take ranked records best first while they fit.
-/// Records larger than the remaining budget are skipped.
-fn fill_budget(
-    ranked: Vec<Scored<'_>>,
+/// Records larger than the remaining budget are skipped. The cap each
+/// record gets is rank- and type-scaled (#1, #2), and the cost is the
+/// tokens of the text as shown — counted exactly when the bundled
+/// tokenizer is available, else the chars/4 estimate (#4). With a
+/// score floor (#5) the fill stops before the first record below it
+/// (records are ranked, so everything after is below it too).
+fn fill_budget<'a>(
+    ranked: Vec<Scored<'a>>,
     max_tokens: usize,
-    max_record_chars: Option<usize>,
-) -> (Vec<Scored<'_>>, usize) {
+    opts: &RecallOptions,
+) -> (Vec<Scored<'a>>, usize) {
+    let counter = token_counter();
     let mut picked = Vec::new();
     let mut used = 0usize;
-    for s in ranked {
-        let t = s.record.est_tokens_capped(max_record_chars);
+    for (rank, mut s) in ranked.into_iter().enumerate() {
+        if let Some(floor) = opts.score_floor {
+            if s.score < floor {
+                break;
+            }
+        }
+        let cap = effective_cap(opts.max_record_chars, rank, s.record.rtype);
+        let shown = display_text_mode(s.record, cap, opts.truncate);
+        let t = if counter.is_exact() {
+            counter.count(&shown)
+        } else {
+            s.record.est_tokens_capped(cap)
+        };
         if used + t <= max_tokens {
             used += t;
+            s.cap_chars = cap;
+            s.cost_tokens = t;
             picked.push(s);
         }
     }
     (picked, used)
+}
+
+/// Post-fill pruning (#10): drop the lowest-value (last) picked record
+/// when every query term it covers is also covered by another picked
+/// record — the greedy fill overbuys at the tail. At most one record is
+/// dropped: the rule is the tail check, not a minimisation to a minimal
+/// cover. "Covered" is defined precisely: tokenise the query with the
+/// same tokeniser as BM25 ([`tokenize`]); a record covers the query
+/// terms it contains as whole words. A record covering no query term at
+/// all (possible from the vector leg of a semantic recall, which can
+/// match paraphrases with no shared words) is covered vacuously, so it
+/// is dropped too. An empty query has no terms, so nothing is pruned,
+/// and the single picked record is never pruned: there is no other
+/// record to cover for it.
+fn prune_covered<'a>(mut picked: Vec<Scored<'a>>, query: &str) -> Vec<Scored<'a>> {
+    let mut terms: Vec<String> = Vec::new();
+    for t in tokenize(query) {
+        if !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    if terms.is_empty() || picked.len() < 2 {
+        return picked;
+    }
+    let covers: Vec<HashSet<String>> = picked
+        .iter()
+        .map(|s| {
+            tokenize(&s.record.text)
+                .into_iter()
+                .filter(|w| terms.contains(w))
+                .collect()
+        })
+        .collect();
+    let tail = picked.len() - 1;
+    let covered_elsewhere: HashSet<&str> = covers[..tail]
+        .iter()
+        .flatten()
+        .map(|t| t.as_str())
+        .collect();
+    if covers[tail]
+        .iter()
+        .all(|t| covered_elsewhere.contains(t.as_str()))
+    {
+        picked.pop();
+    }
+    picked
 }
 
 fn recall_impl<'a>(
@@ -1361,7 +1644,10 @@ fn recall_impl<'a>(
     fill_budget(
         search_impl(records, query, &Filter::tag(tag), now),
         max_tokens,
-        None,
+        &RecallOptions {
+            filter: Filter::tag(tag),
+            ..Default::default()
+        },
     )
 }
 
@@ -1379,13 +1665,34 @@ pub fn recall_with<'a>(
     sidecar: Option<&sidecar::Sidecar>,
     now: i64,
 ) -> (Vec<Scored<'a>>, usize) {
-    let ranked = match (query_vec, sidecar) {
+    let mut ranked = match (query_vec, sidecar) {
         (Some(_), Some(_)) => {
             hybrid_search_filtered(records, query, query_vec, sidecar, &opts.filter, now)
         }
         _ => search_impl(records, query, &opts.filter, now),
     };
-    fill_budget(ranked, max_tokens, opts.max_record_chars)
+    // #3: value-density ranking re-sorts by score per token. The
+    // denominator is the flat-cap estimate: the rank-scaled cap (#1)
+    // depends on the final rank, so it cannot feed the sort. The sort
+    // is stable, so equal densities keep their BM25/hybrid order.
+    if opts.value_density {
+        ranked.sort_by(|a, b| {
+            let da = a.score / a.record.est_tokens_capped(opts.max_record_chars).max(1) as f64;
+            let db = b.score / b.record.est_tokens_capped(opts.max_record_chars).max(1) as f64;
+            db.total_cmp(&da)
+        });
+    }
+    let (mut picked, mut used) = fill_budget(ranked, max_tokens, opts);
+    // #10: post-fill pruning drops a tail record whose query terms are
+    // all covered by higher picked records.
+    if opts.prune {
+        let before = picked.len();
+        picked = prune_covered(picked, query);
+        if picked.len() != before {
+            used = picked.iter().map(|s| s.cost_tokens).sum();
+        }
+    }
+    (picked, used)
 }
 
 /// Recall records fitting a token budget, best first. Records larger than
@@ -1522,6 +1829,8 @@ pub fn hybrid_search_filtered<'a>(
             out.push(Scored {
                 record: r,
                 score: score * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                cap_chars: None,
+                cost_tokens: 0,
             });
         }
     }
@@ -1577,6 +1886,8 @@ pub fn vector_search<'a>(
             out.push(Scored {
                 record: r,
                 score: best as f64 * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                cap_chars: None,
+                cost_tokens: 0,
             });
         }
     }
@@ -1596,7 +1907,10 @@ fn hybrid_recall_impl<'a>(
     fill_budget(
         hybrid_search(records, query, query_vec, sidecar, tag, now),
         max_tokens,
-        None,
+        &RecallOptions {
+            filter: Filter::tag(tag),
+            ..Default::default()
+        },
     )
 }
 

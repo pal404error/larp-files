@@ -41,13 +41,24 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   `ttl_secs` is given; facts, preferences and corrections live forever
   by default. Returns the id only (`stored #<id>`), never the text.
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
-  (default 2000), `tag` (restrict to one project/namespace), `types`
-  (e.g. `["preference", "correction"]`), `max_record_chars` (cut long
-  memories; read the rest with `get`), `full` (return whole records
+  (default: adapts to the query — ≤3 words 500, 4–10 words 1000, >10
+  words 2000), `budget` (`small` 500 / `medium` 2000 / `large` 5000;
+  cannot be combined with `max_tokens`), `tag` (restrict to one
+  project/namespace), `types` (e.g. `["preference", "correction"]`),
+  `max_record_chars` (cut long memories; read the rest with `get`),
+  `truncate` (`head`, the default, or `head-tail`, which keeps the
+  first half of the cap and the last half), `full` (return whole records
   instead of one-line summaries; default false), `semantic`
   (optional boolean, default false), `dry_run` (show what would be
   returned and its token cost without logging the spend; default
-  false). By default each line is a one-line summary with the record id
+  false), `value_density` (rank by score per token instead of raw
+  score; default false), `score_floor` (stop filling before the first
+  memory below this raw score, even with budget left; default none),
+  `prune` (drop a picked tail memory whose query terms are all covered
+  by higher picked memories; default false). A cap is rank- and
+  type-scaled: the top memory gets the full cap, the second half, the
+  third a third, and facts/preferences/corrections get half the room
+  episodes get. By default each line is a one-line summary with the record id
   — call `get` with the ids you actually need instead of paying for
   whole records up front. A record cut short shows `… [+N…]`; the
   record line carries its `#<id>`, so `get <id>` reads the rest. Every
@@ -85,7 +96,12 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
 larp init --client claude   # create the file and write the MCP config
 larp append --type fact --salience 0.9 "the user prefers rust"
 larp recall --max-tokens 2000 rust
+larp recall --budget small rust   # preset: small 500, medium 2000, large 5000
 larp recall --dry-run --max-tokens 2000 rust   # same output, labelled, not logged
+larp recall --max-record-chars 120 --truncate head-tail rust   # keep opening + ending
+larp recall --value-density rust   # rank by score per token (opt-in; loses hit@1 on the bench)
+larp recall --score-floor 0.1 rust   # stop before the first memory below 0.1
+larp recall --prune rust   # drop a tail memory fully covered by higher ones
 larp list --limit 20        # newest first; `next cursor: <id>` pages on
 larp tokens                 # recall spend, last 7 days by day/type/query
 larp index                   # build the vector index for semantic recall

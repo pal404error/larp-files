@@ -152,6 +152,7 @@ fn recall_filters_by_type_and_tag() {
             types: vec![RecordType::Preference],
         },
         max_record_chars: None,
+        ..Default::default()
     };
     let (picked, _) = recall_with(&data.records, "", 1000, &opts, None, None, now);
     assert_eq!(picked.len(), 1);
@@ -162,6 +163,7 @@ fn recall_filters_by_type_and_tag() {
             types: vec![RecordType::Correction, RecordType::Episode],
         },
         max_record_chars: None,
+        ..Default::default()
     };
     let (picked, _) = recall_with(&data.records, "", 1000, &opts, None, None, now);
     let mut ids: Vec<u64> = picked.iter().map(|s| s.record.id).collect();
@@ -173,12 +175,16 @@ fn recall_filters_by_type_and_tag() {
 #[test]
 fn long_record_is_capped_instead_of_filling_the_budget() {
     let f = tmpfile("cap");
-    let long = "x".repeat(4000);
+    // Spaced words on purpose (#4): the WordPiece tokenizer collapses
+    // a >100-char run with no spaces to a single [UNK], so a 4000-char
+    // "xxxx…" blob would count as 1 token and the uncapped case below
+    // would no longer prove anything about the budget.
+    let long = "word ".repeat(800);
     append_record(&f, rec(RecordType::Fact, &long, 1.0)).unwrap();
     append_record(&f, rec(RecordType::Fact, "short one", 0.5)).unwrap();
     let data = read_file(&f).unwrap();
     let now = now_unix();
-    // Uncapped: the 1001-token record does not fit 300 tokens.
+    // Uncapped: the 800-token record does not fit 300 tokens.
     let (picked, _) = recall(&data.records, "", 300, now);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].record.id, 2);
@@ -186,15 +192,19 @@ fn long_record_is_capped_instead_of_filling_the_budget() {
     let opts = RecallOptions {
         filter: Filter::default(),
         max_record_chars: Some(200),
+        ..Default::default()
     };
     let (picked, used) = recall_with(&data.records, "", 300, &opts, None, None, now);
     let ids: Vec<u64> = picked.iter().map(|s| s.record.id).collect();
     assert_eq!(ids, vec![1, 2]);
     assert!(used < 100, "used {used}");
     let shown = display_text(picked[0].record, Some(200));
-    assert!(shown.starts_with(&"x".repeat(200)));
+    // 39 whole "word " repeats: the 40th loses its trailing space to
+    // display_text's trim_end, and the stored text is 3999 chars
+    // (#35 trims the trailing space), so 3799 are omitted.
+    assert!(shown.starts_with(&"word ".repeat(39)));
     // #9: the short marker "… [+N…]"; the id lives on the record line.
-    assert!(shown.ends_with("… [+3800…]"), "{shown}");
+    assert!(shown.ends_with("… [+3799…]"), "{shown}");
     assert!(!shown.contains("larp get"), "{shown}");
     // Short text is untouched by the cap.
     assert_eq!(display_text(picked[1].record, Some(200)), "short one");
@@ -216,8 +226,10 @@ fn cli_get_forget_type_and_cap() {
     let (ok, out) = cli(&f, &["recall", "--max-record-chars", "20"]);
     assert!(ok, "{out}");
     // #9: short cap marker; the record line still carries #2, so `get 2`
-    // below reads the rest.
-    assert!(out.contains("… [+285…]"), "{out}");
+    // below reads the rest. #1: the episode ranks second (both records
+    // have salience 0.5, so file order wins), so its cap is 20 / 2 = 10
+    // and 295 chars are omitted.
+    assert!(out.contains("… [+295…]"), "{out}");
     assert!(out.contains("#2 [episode]"), "{out}");
     let (ok, out) = cli(&f, &["get", "2"]);
     assert!(ok && out.contains(&"y".repeat(300)), "{out}");
@@ -268,7 +280,9 @@ fn mcp_forget_get_types_and_cap() {
         "{}",
         out[5]
     );
-    assert!(out[6].contains("… [+450…]"), "{}", out[6]);
+    // #1/#2: the fact ranks second, so its cap is 50 × 0.5 / 2 = 12
+    // chars and 488 of its 500 are omitted.
+    assert!(out[6].contains("… [+488…]"), "{}", out[6]);
     assert!(out[7].contains(&long), "{}", out[7]);
     assert!(
         out[7].contains("to be forgotten (superseded or expired)"),
@@ -489,7 +503,9 @@ fn cli_recall_writes_ledger_and_tokens_reports_it() {
     assert_eq!(entries[0]["records"], 1);
     assert!(entries[0]["tokens_used"].as_u64().unwrap() > 0);
     assert_eq!(entries[0]["types"]["fact"], 1);
-    assert!(entries[0]["max_tokens"].as_u64().unwrap() == 2000);
+    // #6: "rust" is one word, so the adaptive budget is 500, not the
+    // old 2000 default.
+    assert!(entries[0]["max_tokens"].as_u64().unwrap() == 500);
     let (ok, out) = cli(&f, &["tokens"]);
     assert!(ok, "{out}");
     assert!(out.contains("total: 1 recalls"), "{out}");
@@ -523,7 +539,8 @@ fn recall_receipt_includes_record_count() {
     assert!(out.contains(", 2 records"), "{out}");
     let (ok, out) = cli(&f, &["recall", "nothing matches this"]);
     assert!(ok, "{out}");
-    assert!(out.contains("tokens used: 0 / 2000, 0 records"), "{out}");
+    // #6: a 3-word query gets the 500-token adaptive budget.
+    assert!(out.contains("tokens used: 0 / 500, 0 records"), "{out}");
     let out = mcp(
         &f,
         &[
@@ -536,7 +553,7 @@ fn recall_receipt_includes_record_count() {
     assert!(out[0].contains(", 2 records"), "{}", out[0]);
     assert!(out[1].contains(", 2 records"), "{}", out[1]);
     assert!(
-        out[2].contains("tokens used: 0 / 2000, 0 records"),
+        out[2].contains("tokens used: 0 / 500, 0 records"),
         "{}",
         out[2]
     );
