@@ -31,7 +31,7 @@ Agents today store long-term memory in one of two extremes:
 ## The Solution: `.larp`
 
 `.larp` is the local-first file format in between. One portable file with:
-- **Append-only CRC-checked frames** with zstd compression (v3).
+- **Append-only CRC-checked blocks** with zstd compression (v4: 4 KiB blocks, manifest, in-file embeddings).
 - **Audit preservation:** Corrections supersede older entries without rewriting history.
 - **Budgeted Recall:** Returns the highest-scoring memories that fit strictly inside your token budget, saving up to **99.3% in token overhead**.
 - **Native MCP Server:** Plug directly into Claude Code, Cursor, VS Code Copilot, or Codex via stdio.
@@ -208,7 +208,7 @@ paper-grade — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
 [docs/VECTORS.md](docs/VECTORS.md) for the full analysis.
 
 > [!NOTE]
-> **Radical Transparency:** Per-record framing (now variable-length in v3) still adds overhead per record, which limits compression gains on tiny (60–100 char) strings, and per-record compression cannot exploit repetition across records. The true breakthrough is **token efficiency**: serving ranked memories within budget rather than dumping hundreds of thousands of tokens into your LLM prompt. Read the full analysis in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+> **Radical Transparency:** Per-record framing (variable-length in v3) still adds overhead per record, which limits compression gains on tiny (60–100 char) strings, and per-record compression cannot exploit repetition across records — v4's block compression closes that gap when packed (600 bench-style records: 13,349 bytes packed vs 102,605 in v3), though the append path stays bigger than v3 at small scale. The true breakthrough is **token efficiency**: serving ranked memories within budget rather than dumping hundreds of thousands of tokens into your LLM prompt. Read the full analysis in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
@@ -229,10 +229,10 @@ See [docs/COMPARISON.md](docs/COMPARISON.md) for detailed evaluation criteria.
 
 ## Format & Specifications
 
-- **Magic & Version:** Header with `LARP` magic bytes and format version (v3).
-- **Framing:** CRC32-checked append-only records, varint headers, zstd or raw per record.
+- **Magic & Version:** Header with `LARP` magic bytes and format version (v4).
+- **Framing:** CRC32-checked append-only blocks, manifest + segments, varint headers, zstd or raw per block.
 - **Decompression Guard:** 16 MiB decompression limit prevents memory bombs.
-- **Auto-Migration:** v1/v2 files are seamlessly recognized and upgraded to v3.
+- **Auto-Migration:** v1/v2/v3 files are seamlessly recognized and upgraded to v4.
 
 Read the formal specification in [docs/FORMAT.md](docs/FORMAT.md).
 

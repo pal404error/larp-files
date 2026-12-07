@@ -7,14 +7,13 @@
 //! not the hoped-for one (notably #31's 512-byte dict and #39's
 //! long-mode non-win).
 
-use larp_memory::sidecar::{build_index, sidecar_path, Embedder, Quantisation};
+use larp_memory::sidecar::{build_index, load_vectors, sidecar_path, Embedder, Quantisation};
 use larp_memory::{
     append_record, dict_path, forget_marker, load_dict, read_file, train_dict, Record, RecordType,
 };
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
 fn tmpfile(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("larp-compress-{name}-{}.larp", std::process::id()));
@@ -31,6 +30,23 @@ fn rec(rtype: RecordType, text: &str) -> Record {
 
 fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The in-file embedding size `larp index` reports for a v4 file
+/// ("embeddings: in-file (N bytes)").
+fn in_file_embedding_bytes(out: &std::process::Output) -> u64 {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let marker = "embeddings: in-file (";
+    let start = text
+        .find(marker)
+        .expect("index output must report in-file embeddings");
+    let rest = &text[start + marker.len()..];
+    let end = rest
+        .find(" bytes)")
+        .expect("index output must end the byte count");
+    rest[..end]
+        .parse()
+        .expect("in-file embedding byte count must be a number")
 }
 
 /// Agent-memory-like text with a shared vocabulary: the "bench corpus"
@@ -215,51 +231,51 @@ fn dict_too_small_file_refuses_to_train() {
 
 #[test]
 fn episode_encodes_smaller_at_level_19_than_fact_at_level_3() {
-    // #32: the same natural-prose text, stored once as an episode
-    // (zstd 19) and once as a fact (zstd 3). Measured on this text:
-    // L19 498B vs L3 517B of payload (96.3%). The record ttl is 0 in
-    // both files, so the only difference is the compression level.
+    // #32, v4: compression levels are per SEGMENT now, not per
+    // record — hot segments use zstd 3, cold segments zstd 19. The
+    // same natural-prose episode therefore encodes smaller in a cold
+    // segment than in a hot one (v3 measured L19 498B vs L3 517B of
+    // payload on this text). Episodes reach cold segments through
+    // `gc` (records older than a year), so the level-19 benefit
+    // applies to aged prose, not to fresh records.
     let prose = "On Tuesday the team sat down to review the quarterly plan. Priya walked through the onboarding funnel numbers and pointed out that the drop-off after the second screen had grown since the pricing change. Marco suggested a shorter trial flow with the call to action moved above the fold, and the group agreed to test it on a quarter of new signups. After lunch, the conversation turned to the flaky integration test that had been failing on the retry path. Sam traced it to a race between the backoff timer and the connection pool, and sketched a fix that serialises the retry attempts. The database migration runbook came up last: the rollback plan needs a rehearsal before the production move, so the team booked a dry run for Thursday morning with the on-call rotation covering the window. Notes were filed and the owners for each workstream confirmed they would follow up next week.";
-    let ep = tmpfile("lvl-episode");
-    append_record(&ep, rec(RecordType::Episode, prose)).unwrap();
-    let fa = tmpfile("lvl-fact");
-    append_record(&fa, rec(RecordType::Fact, prose)).unwrap();
+    let ep = rec(RecordType::Episode, prose);
+    let hot =
+        larp_memory::v4::build_file_bytes(std::slice::from_ref(&ep), &[], None, 0, None).unwrap();
+    let cold =
+        larp_memory::v4::build_file_bytes(&[], std::slice::from_ref(&ep), None, 0, None).unwrap();
     println!(
-        "#32 file bytes: episode (L19) {} vs fact (L3) {}",
-        file_len(&ep),
-        file_len(&fa)
+        "#32 file bytes: episode cold (L19) {} vs hot (L3) {}",
+        cold.len(),
+        hot.len()
     );
     assert!(
-        file_len(&ep) < file_len(&fa),
-        "episode at level 19 must encode smaller than the same text as a fact at level 3"
+        cold.len() < hot.len(),
+        "episode at level 19 (cold segment) must encode smaller than the same text at level 3 (hot segment)"
     );
-    // Round-trip: both decode exactly, and decompression time is
-    // level-independent (measured, printed, not asserted — timing is
-    // too noisy for an assertion).
-    let ep_data = read_file(&ep).unwrap();
-    assert_eq!(ep_data.records.len(), 1);
-    assert_eq!(ep_data.records[0].text, prose);
-    let fa_data = read_file(&fa).unwrap();
-    assert_eq!(fa_data.records[0].text, prose);
-    let ep_bytes = std::fs::read(&ep).unwrap();
-    let fa_bytes = std::fs::read(&fa).unwrap();
-    let t0 = Instant::now();
-    for _ in 0..50 {
-        let _ = read_file(&ep).unwrap();
-    }
-    let t_ep = t0.elapsed();
-    let t0 = Instant::now();
-    for _ in 0..50 {
-        let _ = read_file(&fa).unwrap();
-    }
-    let t_fa = t0.elapsed();
-    println!(
-        "#32 read 50x: episode file {t_ep:?}, fact file {t_fa:?} (bytes {} vs {})",
-        ep_bytes.len(),
-        fa_bytes.len()
-    );
-    let _ = std::fs::remove_file(&ep);
-    let _ = std::fs::remove_file(&fa);
+    // Round-trip: both decode exactly.
+    let f_hot = tmpfile("lvl-hot");
+    std::fs::write(&f_hot, &hot).unwrap();
+    let f_cold = tmpfile("lvl-cold");
+    std::fs::write(&f_cold, &cold).unwrap();
+    let hot_data = read_file(&f_hot).unwrap();
+    assert_eq!(hot_data.records.len(), 1);
+    assert_eq!(hot_data.records[0].text, prose);
+    let cold_data = read_file(&f_cold).unwrap();
+    assert_eq!(cold_data.cold.len(), 0, "cold needs include_cold to read");
+    assert_eq!(cold_data.records.len(), 0);
+    let cold_data = larp_memory::read_file_with(
+        &f_cold,
+        larp_memory::ReadOptions {
+            include_cold: true,
+            summaries_only: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(cold_data.cold.len(), 1);
+    assert_eq!(cold_data.cold[0].text, prose);
+    let _ = std::fs::remove_file(&f_hot);
+    let _ = std::fs::remove_file(&f_cold);
 }
 
 #[test]
@@ -322,19 +338,26 @@ fn sidecar_sizes_fp16_half_int8_quarter_on_bench_corpus() {
         calls: Cell::new(0),
     };
     let fp32 = build_index(&f, &embedder, true, Quantisation::Fp32).unwrap();
+    let fp32_enc = load_vectors(&f).unwrap().unwrap().encode().len();
     let fp16 = build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
+    let fp16_enc = load_vectors(&f).unwrap().unwrap().encode().len();
     let int8 = build_index(&f, &embedder, true, Quantisation::Int8).unwrap();
+    let int8_enc = load_vectors(&f).unwrap().unwrap().encode().len();
     println!(
-        "#33/#34 bench-corpus sidecar bytes: fp32 {} fp16 {} int8 {}",
-        fp32.sidecar_bytes, fp16.sidecar_bytes, int8.sidecar_bytes
+        "#33/#34 bench-corpus sidecar bytes: fp32 {} fp16 {} int8 {} (in-file compressed: fp32 {} fp16 {} int8 {})",
+        fp32_enc, fp16_enc, int8_enc, fp32.sidecar_bytes, fp16.sidecar_bytes, int8.sidecar_bytes
     );
     assert_eq!(fp32.total_chunks, 20);
     // Ratios, not exact bytes: fp16 is half of fp32, int8 is half of
     // fp16 and a quarter of fp32 (plus a fixed header and per-vector
     // scale bytes, hence the 55/30 bounds instead of 50/25).
-    assert!(fp16.sidecar_bytes * 100 < fp32.sidecar_bytes * 55);
-    assert!(int8.sidecar_bytes * 100 < fp16.sidecar_bytes * 55);
-    assert!(int8.sidecar_bytes * 100 < fp32.sidecar_bytes * 30);
+    // Compared on the uncompressed sidecar encoding: in v4 the
+    // in-file embedding segments are zstd-compressed, and compression
+    // narrows the ratios (56% fp16/fp32 on this corpus), so the
+    // compressed segment sizes cannot carry the 55% bound.
+    assert!(fp16_enc * 100 < fp32_enc * 55);
+    assert!(int8_enc * 100 < fp16_enc * 55);
+    assert!(int8_enc * 100 < fp32_enc * 30);
     let _ = std::fs::remove_file(&f);
     let _ = std::fs::remove_file(sidecar_path(&f));
 }
@@ -494,7 +517,7 @@ fn cli_index_quant_flag_controls_sidecar_size() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let fp16_bytes = file_len(&sidecar_path(&f));
+    let fp16_bytes = in_file_embedding_bytes(&out);
     let out = Command::new(bin)
         .arg("--file")
         .arg(&f)
@@ -509,8 +532,8 @@ fn cli_index_quant_flag_controls_sidecar_size() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let int8_bytes = file_len(&sidecar_path(&f));
-    println!("#34 CLI sidecar: fp16 {fp16_bytes}B, int8 {int8_bytes}B");
+    let int8_bytes = in_file_embedding_bytes(&out);
+    println!("#34 CLI embeddings: fp16 {fp16_bytes}B, int8 {int8_bytes}B");
     assert!(int8_bytes < fp16_bytes);
     let out = Command::new(bin)
         .arg("--file")

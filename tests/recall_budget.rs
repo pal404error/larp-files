@@ -325,36 +325,62 @@ fn chars4_vs_exact_measurement() {
 
 #[test]
 fn cli_tally_uses_exact_count_when_model_present() {
-    // #4: the same recall tallies 8 tokens by chars/4 (28 chars -> 7+1)
-    // and 6 by exact count (5 content tokens + 1).
-    let f = tmpfile("exact-cli");
-    append_record(
-        &f,
-        rec(RecordType::Fact, "rust is the systems language", 0.9),
-    )
-    .unwrap();
+    // #4 + #82: the tally uses the count STORED at write time. A
+    // record written with the model present stores the exact count
+    // (5 content tokens + 1 = 6); a record written without a model
+    // stores chars/4 (28 chars -> 7+1 = 8). The tally follows the
+    // stored count in both cases, whatever the recall-time
+    // environment — the count no longer flips when the tokenizer
+    // appears or disappears.
     let empty = std::env::temp_dir().join(format!("larp-no-model-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&empty);
     std::fs::create_dir_all(&empty).unwrap();
-    let (ok, out) = cli_env(
-        &f,
-        &["recall", "rust"],
-        &[("LARP_MODEL_DIR", empty.to_str().unwrap())],
-    );
-    assert!(ok, "{out}");
-    assert!(out.contains("tokens used: 8 / 500, 1 records"), "{out}");
-    let _ = std::fs::remove_dir_all(&empty);
+    let empty = empty.to_str().unwrap().to_string();
     if let Some(dir) = model_dir() {
+        let dir = dir.to_str().unwrap().to_string();
+        let f = tmpfile("exact-cli");
         let (ok, out) = cli_env(
             &f,
+            &["remember", "--type", "fact", "rust is the systems language"],
+            &[("LARP_MODEL_DIR", dir.as_str())],
+        );
+        assert!(ok, "{out}");
+        for env in [empty.as_str(), dir.as_str()] {
+            let (ok, out) = cli_env(&f, &["recall", "rust"], &[("LARP_MODEL_DIR", env)]);
+            assert!(ok, "{out}");
+            assert!(out.contains("tokens used: 6 / 500, 1 records"), "{out}");
+        }
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(ledger_file(&f));
+    }
+    let g = tmpfile("exact-cli-nomodel");
+    let (ok, out) = cli_env(
+        &g,
+        &["remember", "--type", "fact", "rust is the systems language"],
+        &[("LARP_MODEL_DIR", empty.as_str())],
+    );
+    assert!(ok, "{out}");
+    // Recalled with the model present, the tally still follows the
+    // stored chars/4 count.
+    if let Some(dir) = model_dir() {
+        let (ok, out) = cli_env(
+            &g,
             &["recall", "rust"],
             &[("LARP_MODEL_DIR", dir.to_str().unwrap())],
         );
         assert!(ok, "{out}");
-        assert!(out.contains("tokens used: 6 / 500, 1 records"), "{out}");
+        assert!(out.contains("tokens used: 8 / 500, 1 records"), "{out}");
     }
-    let _ = std::fs::remove_file(&f);
-    let _ = std::fs::remove_file(ledger_file(&f));
+    let (ok, out) = cli_env(
+        &g,
+        &["recall", "rust"],
+        &[("LARP_MODEL_DIR", empty.as_str())],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("tokens used: 8 / 500, 1 records"), "{out}");
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_file(&g);
+    let _ = std::fs::remove_file(ledger_file(&g));
 }
 
 // ---------- #5 stop-early on marginal score ----------

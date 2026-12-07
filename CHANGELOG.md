@@ -7,6 +7,113 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 
 ## [Unreleased]
 
+---
+
+## [2.0.0] — 2026-12-08
+
+**Breaking:** the on-disk format moves from v3 to v4, and the crate version
+bumps 1.5.0 → 2.0.0. Readers accept v1/v2/v3 AND v4; appending to a
+v1/v2/v3 file auto-migrates it to v4 (records, tags, and any `.vec`
+sidecar folded in; the stale `.vec` is left on disk and ignored
+afterwards). `larp init` creates v4 files. See `SPEC.md` (v0.4) and
+`docs/FORMAT.md` for the full v4 layout. Whether to tag/release 2.0.0
+is a separate decision — the bump is done, not assumed.
+
+### Added
+- **Format v4 — block-compressed segments (#81):** the file is divided
+  into 4 KiB blocks holding complete frames (never split a frame),
+  compressed independently with zstd (level 3 hot/text/embedding,
+  level 19 cold). Recall reads only the blocks containing candidate
+  records. 600 bench-style records pack to 13,349 bytes vs 102,605
+  in v3 — but the append path writes one block per record and pays
+  the 4,096-byte manifest slot, so an append-built v4 file is bigger
+  than v3 at small scale (16-record bench corpus: v3 1,391 B, v4
+  packed 5,327 B, v4 appended 6,288 B). The size win is a packing
+  win; compaction is what packs.
+- **Checksums per block (#87):** each v4 block carries its own CRC32.
+  On read a bad-CRC block is SKIPPED, its bytes are saved to a
+  `<file>.torn-<ts>-blk<offset>` file (save-first, as for the torn
+  tail), the read reports the skipped block (stderr warning and
+  `larp verify`), and the rest of the file stays readable.
+- **Tag bitmap + interned tags (#85, #36):** the manifest carries a tag
+  table (distinct tag strings, first-seen order); each record stores
+  a variable-length bitmap (bit i = has tag i) instead of the tag
+  strings. 600 records sharing two tags: v4 packed 6,896 bytes vs
+  v3 40,571. A record with 100 tags round-trips (no silent
+  truncation past 64 bits).
+- **Type-specific frames (#86):** v4 frames carry a field-presence
+  flags byte; optional fields (TTL, supersedes, tags bitmap, meta,
+  TL;DR/lead) are omitted when empty/default. A minimal preference
+  frame is 25 bytes (v3: 31); a record with all fields present still
+  round-trips exactly.
+- **Stored token-count per record (#82):** each v4 record carries its
+  token count, computed at write time (exact tokenizer for texts up
+  to 16 KiB — BPE is superlinear on very long inputs, so above 16 KiB
+  the stored count is the chars/4 + 1 estimate). Recall and the ledger
+  use the stored count instead of recomputing it. Migration writes it;
+  v3 records fall back to computing it on read.
+- **Summary + full-text split (#83, PARTIAL):** the storage split is
+  done — each record's inline portion carries its summary (TL;DR /
+  episode lead / first line, computed at write time and stored
+  explicitly) and the full text lives in a cold-text segment;
+  summary-mode reads never open the cold section, `get` returns the
+  full text, short records stay inline. PARTIAL because recall still
+  ranks on full text: ranking on summaries alone made a record with
+  an explicit TL;DR unfindable by a term living only in its body
+  (`explicit_tldr_is_used_verbatim_on_cli_and_mcp` failed with 0
+  records). The summary-only reader exists and is tested; wiring it
+  into recall ranking is deferred.
+- **Sidecar folded in (#84):** v4 files carry embeddings in the file
+  itself (embedding segments, keyed by record id + chunk, with model
+  id, dim and quantisation from the v2 sidecar header). `larp index`
+  writes embeddings INTO the `.larp` file (no `.vec` created for v4);
+  a v4 file without embeddings auto-indexes into the file on first
+  semantic recall.
+- **Append-only segments with a manifest (#89):** the v4 file has a
+  manifest (segment id, offset, length, record count, id range, kind,
+  supersession list) at a fixed offset with a CRC and generation
+  counter; segment bytes are written and fsynced before the manifest
+  is rewritten, and a torn manifest falls back to scanning segment
+  headers (tag table rebuilt from block headers' `new_tags`). Appends
+  go to the current open segment; a new segment starts at 256 records
+  or 64 KiB. Compaction rewrites segments into fewer (6 → 2 segments
+  across three append+index cycles).
+- **Cold archive segment (#90):** `larp gc` moves records older than 1
+  year (with their whole supersession chain, only when every member
+  is that old) into a cold segment (`kind=cold`); default recall
+  skips cold segments; `recall --archive` (CLI) / `archive: true`
+  (MCP) opens both the cold segment AND `<file>.archive-*.larp` files.
+- **Selective reads (#88):** `get` and single-record reads use
+  positioned reads (`std::fs::File::read_at`) — only the blocks the
+  read needs, never the whole file (a selective read of record 100
+  in a 120-record file touches 7,903 of 16,962 bytes). This is
+  positioned reads, NOT mmap: true mmap needs the `memmap2` crate,
+  which was not added (no new crates without asking) — open decision
+  for the parent. A bug fixed along the way: the incremental-index
+  branch was unreachable (the quant-change branch matched first and
+  rewrote the whole file on every re-index); it now requires an
+  actual quant difference.
+- **Delta encoding for corrections (#37):** a correction frame may
+  carry a prefix/suffix delta against the record it supersedes
+  (reconstruction `base[..prefix] + middle + base[len-suffix..]`)
+  when it saves bytes, else the full text. A small correction to a
+  310-char record stores a 24-byte delta frame vs 329 bytes for the
+  full copy. Deltas are never written against a base that would
+  split, and compaction never drops a base a live delta references.
+- **Marker text compression (#40, PARTIAL):** markers are ordinary
+  records inside blocks, so they share compression — but only when
+  packed. Six forget markers cost 84 marginal bytes packed (section D
+  measured 34 B together vs 288 B in own frames) and 384 marginal
+  bytes appended, because the append path writes one block per record
+  (each pays a block header + a zstd frame). Sharing holds in packed
+  builds (compaction), not on the append path.
+- **Recall behaviour unchanged by v4:** `larp bench-recall` is identical
+  before and after (uncapped 1258 tokens, 5/9 hit@1, 6 hit@5; cap 50:
+  209 tokens, 5/9, 41.8 tok/correct), and the token bench is unchanged
+  (1522 tokens without a model, 1258 with the exact tokenizer, gate
+  1674).
+
+
 ### Added
 - **Summarisation & distillation, section E (#41–#50):** everything in
   this section is EXTRACTIVE and deterministic — first sentences,
@@ -785,9 +892,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   It is an ESTIMATE, not an audit — record texts may have
   changed since the recall — and if a saving can't be shown in
   the ledger, it doesn't count.
-
-### Planned
-- **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
 
 ---
 

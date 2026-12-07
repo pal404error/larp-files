@@ -58,6 +58,47 @@ the gate still guards against future 3x regressions.
 best memories in 1,991 tokens — **99.3% fewer tokens** than a full-file dump.
 That, not raw bytes, is what saves agent cost.
 
+## Format v4 (2.0.0, 2026-12-08)
+
+v4 replaces per-record framing with block-compressed segments (4 KiB
+blocks, one zstd frame per block), a manifest, a tag table with per-record
+bitmaps, presence-flag frames, stored token counts, a summary/full-text
+split, in-file embeddings, and delta corrections. Measured on this VM:
+
+| Corpus | v3 | v4 packed (compaction steady state) | v4 appended (one block per append) |
+|---|---|---|---|
+| 600 bench-style records (~160 chars, 2 shared tags) | 102,605 B | **13,349 B (7.7× smaller)** | 113,969 B |
+| 600 records sharing 2 tags | 40,571 B | **6,896 B (5.9× smaller)** | 43,856 B |
+| Real 16-record bench corpus | 1,391 B | 5,327 B | 6,288 B |
+
+The honest reading: **the v4 size win is a packing win, not an append win.**
+The append path writes one block per record and pays the 4,096-byte
+manifest slot, so a small or append-built v4 file is BIGGER than the same
+v3 file (at 16 records the slot alone is 3× the whole v3 file). The win
+appears in the packed build — block compression exploiting repetition
+*across* records, the tag table storing shared strings once, no per-frame
+CRC, and presence flags omitting empty fields. Compaction is what packs,
+so the steady state after `larp gc` / `larp dedup --compact` is the packed
+number. Other v4 measurements: a minimal preference frame is 25 bytes (v3:
+31); a small correction to a 310-char record stores a 24-byte delta frame
+vs 329 bytes for the full copy; six forget markers cost 84 marginal bytes
+packed (section D measured 34 B together vs 288 B in own frames) but 384
+marginal bytes appended — markers share blocks only when packed (#40
+PARTIAL). A selective `get` of record 1 in a 120-record file reads 5,082
+bytes, and a selective read of record 100 reads 7,903 of a 16,962-byte file
+— positioned reads (`read_at`), not mmap: no `memmap2` dependency was
+added, so this is selective block reads, not memory mapping.
+
+**Recall behaviour is unchanged by v4.** `larp bench-recall` before and
+after the migration, identical: uncapped 1258 tokens, 5/9 hit@1, 6 hit@5,
+251.6 tok/correct; cap 50: 209 tokens, 5/9, 41.8 tok/correct. The token
+bench is likewise unchanged: 1522 tokens without a model, 1258 with the
+exact tokenizer (gate 1674). The summary/full-text split (#83) is PARTIAL
+for exactly this reason: recall still ranks on full text, because ranking
+on summaries alone made a record with an explicit TL;DR unfindable by a
+term that lives only in its body — the storage split is done, the
+summary-only ranking is not.
+
 ## Semantic recall (fixed set) — v1.4
 
 Method: `cargo run --release --example semantic_bench` — a fixed corpus
@@ -128,7 +169,9 @@ Python prototype's corpora too (synthetic: vector R@10 0.840 vs hybrid
    under 8 KiB of record text, and files without a dictionary work
    exactly as before.
 2. **Block-compressed segments** (compress batches of records together) to
-   exploit cross-record repetition.
+   exploit cross-record repetition. DONE in v4 (2.0.0): 4 KiB blocks, one
+   zstd frame per block — 600 bench-style records pack to 13,349 bytes vs
+   102,605 in v3. See "Format v4" above for the honest append-path caveat.
 3. **Faster appends**: DONE in v3 — appends scan frame headers only
    (CRC-checked, no decompression) to find the next id: 4 ms at 10k
    records, down from 65 ms. The MCP server additionally caches records

@@ -6,14 +6,15 @@ mod mcp;
 
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
 use larp_memory::sidecar::{
-    build_index, file_stat, read_sidecar, sidecar_path, Embedder, Quantisation, Sidecar,
+    build_index, index_is_fresh, load_vectors, sidecar_path, Embedder, Quantisation, Sidecar,
 };
+use larp_memory::v4::get_record_v4;
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, apply_dedup, bench_caps,
     bench_corpus_texts, bench_recall_report, budget_preset, compact, compact_merge_tombstones,
     create_file, dedup_dry_run_text, default_ttl, dict_path, display_tags, display_text_mode,
     dump_markdown, end_session, evict_zero_credit, expensive_records_report, export_jsonl,
-    extract_preferences, find_duplicate, forget_below, forget_marker, gc_maintenance,
+    extract_preferences, file_is_v4, find_duplicate, forget_below, forget_marker, gc_maintenance,
     gc_report_text, hybrid_search_filtered, import_jsonl, ledger_file_stat, live_records,
     long_episode_warning, now_unix, parse_markdown, picked_display_text, promote_record,
     qa_cache_ids, read_archives, read_budget_config, read_file, read_ledger, recall_with,
@@ -214,21 +215,19 @@ fn load_semantic(file: &Path, record_count: usize, query: &str) -> Option<(Vec<f
             return None;
         }
     };
-    let vec_path = sidecar_path(file);
-    let needs_index = match (read_sidecar(&vec_path), file_stat(file)) {
-        (Ok(Some(sc)), Ok((mtime_ns, len))) => !sc.is_fresh(
-            embedder.model_id(),
-            embedder.dim(),
-            Quantisation::default(),
-            mtime_ns,
-            len,
-            record_count as u64,
-        ),
-        (Ok(None), _) => true,
-        _ => true,
-    };
+    // #84: freshness is v4-aware — in-file vectors are fresh when the
+    // model/dim/quant match and the stored source count equals the
+    // record count; mtime/length do not matter for v4.
+    let needs_index = !index_is_fresh(
+        file,
+        embedder.model_id(),
+        embedder.dim(),
+        Quantisation::default(),
+        record_count,
+    );
     if needs_index {
-        if vec_path.exists() {
+        let has_vectors = load_vectors(file).ok().flatten().is_some();
+        if has_vectors {
             eprintln!("vector index is stale — re-indexing {record_count} records…");
         } else {
             eprintln!("no vector index yet — indexing {record_count} records…");
@@ -238,7 +237,7 @@ fn load_semantic(file: &Path, record_count: usize, query: &str) -> Option<(Vec<f
             return None;
         }
     }
-    let sidecar = match read_sidecar(&vec_path) {
+    let sidecar = match load_vectors(file) {
         Ok(Some(sc)) => sc,
         _ => {
             eprintln!("vector index unreadable; falling back to BM25");
@@ -570,6 +569,37 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("invalid id: '{s}'"))
                 })
                 .collect::<Result<_, _>>()?;
+            if file_is_v4(file) {
+                // #88/#83: selective reads — one block per id, no
+                // full-file scan, full text resolved from the cold-text
+                // segment. Collect first, print after: any id the
+                // manifest cannot decide (torn manifest, missing
+                // supersession lists) falls back to a full read below
+                // instead of printing a partial answer.
+                let mut lines: Vec<(Record, bool)> = Vec::new();
+                let mut selective = true;
+                for id in &ids {
+                    match get_record_v4(file, *id, now_unix()) {
+                        Ok(Some((r, live))) => lines.push((r, live)),
+                        Ok(None) => return Err(format!("no such record #{id}")),
+                        Err(_) => {
+                            selective = false;
+                            break;
+                        }
+                    }
+                }
+                if selective {
+                    for (r, live) in &lines {
+                        let state = if *live {
+                            ""
+                        } else {
+                            " (superseded or expired)"
+                        };
+                        println!("{}{state}", record_line(r, None));
+                    }
+                    return Ok(());
+                }
+            }
             let data = read_file(file)?;
             let live: std::collections::HashSet<u64> = live_records(&data.records, now_unix())
                 .iter()
@@ -618,6 +648,12 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
+            }
+            if !data.skipped_blocks.is_empty() {
+                eprintln!(
+                    "warning: skipped {} block(s) with bad checksums (see `larp verify`)",
+                    data.skipped_blocks.len()
+                );
             }
             let records = data.records;
             let hits = match semantic
@@ -793,15 +829,30 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                         .unwrap_or_else(|| adaptive_budget(&query))
                 }
             });
+            // #83: recall ranks on the FULL text (the cold-text
+            // segments are read) and displays the stored summaries:
+            // ranking on the summaries alone would make a record
+            // unfindable by a query term that lives in its body but
+            // not in its TL;DR (explicit_tldr test). The summary-only
+            // read path exists for readers that need it
+            // (`read_file_with(summaries_only=true)`), and `get`
+            // resolves full text from the cold section.
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
-            // #80: archive recall searches the archive files INSTEAD
-            // of the main file. It is BM25-only (the sidecar holds
-            // the main file's vectors), skips the QA cache (it keys
-            // on the main file), and is never logged to the ledger
-            // (the returned ids are not in the main file).
+            if !data.skipped_blocks.is_empty() {
+                eprintln!(
+                    "warning: skipped {} block(s) with bad checksums (see `larp verify`)",
+                    data.skipped_blocks.len()
+                );
+            }
+            // #80/#90: archive recall searches the cold segment and
+            // the archive files INSTEAD of the main file. It is
+            // BM25-only (the sidecar holds the main file's vectors),
+            // skips the QA cache (it keys on the main file), and is
+            // never logged to the ledger (the returned ids are not in
+            // the main file).
             let archive = has_flag(rest, "--archive");
             if archive && semantic {
                 eprintln!("archive recall is BM25-only; --semantic ignored");
@@ -1194,14 +1245,15 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            // Dry run (default): read-only. The sidecar is read when
-            // present; a missing one only means no vector-duplicate
-            // section — the text clusters are still reported.
+            // Dry run (default): read-only. The vectors are read
+            // when present (in-file for v4, `.vec` for v1–v3); a
+            // missing index only means no vector-duplicate section —
+            // the text clusters are still reported.
             let data = read_file(file)?;
             if data.torn {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
-            let sidecar = read_sidecar(&sidecar_path(file)).ok().flatten();
+            let sidecar = load_vectors(file).ok().flatten();
             print!(
                 "{}",
                 dedup_dry_run_text(&data.records, sidecar.as_ref(), now_unix())
@@ -1264,6 +1316,27 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             println!("format_version: {}", r.version);
             println!("file_size_bytes: {}", r.file_size);
             println!("records: {} ({} live)", r.total_records, r.live_records);
+            if r.version == 4 {
+                println!("segments: {}", r.segments);
+                println!("cold_records: {}", r.cold_records);
+                println!(
+                    "manifest: {}",
+                    if r.manifest_torn {
+                        "TORN (recovered by scanning)"
+                    } else {
+                        "ok"
+                    }
+                );
+            }
+            if !r.skipped_blocks.is_empty() {
+                println!("skipped_blocks: {}", r.skipped_blocks.len());
+                for b in &r.skipped_blocks {
+                    println!(
+                        "  block at offset {} ({} bytes): {}",
+                        b.offset, b.len, b.reason
+                    );
+                }
+            }
             if r.torn {
                 println!(
                     "status: TORN — {} bad bytes past the last valid frame",
@@ -1430,11 +1503,17 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             }
             println!("model: {MODEL_ID}");
             println!("quantisation: {}", quant.name());
-            println!(
-                "sidecar: {} ({} bytes)",
-                sidecar_path(file).display(),
-                report.sidecar_bytes
-            );
+            if file_is_v4(file) {
+                // #84: the vectors live in the file itself; no `.vec`
+                // sidecar is created for v4 files.
+                println!("embeddings: in-file ({} bytes)", report.sidecar_bytes);
+            } else {
+                println!(
+                    "sidecar: {} ({} bytes)",
+                    sidecar_path(file).display(),
+                    report.sidecar_bytes
+                );
+            }
             Ok(())
         }
         "dict" => {

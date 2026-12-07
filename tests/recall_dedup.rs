@@ -899,11 +899,15 @@ fn dedup_compact_removes_pointers_and_targets_with_backup() {
         .collect();
     let bytes_before = std::fs::metadata(&f).unwrap().len();
     let report = compact_merge_tombstones(&f).unwrap();
-    // 3 live pointers (1 size-2 + 2 size-3) and their 4 dead targets
-    // (1 member + canonical + 2 members).
+    // 3 live pointers (1 size-2 + 2 size-3) are removed, but only 3
+    // of their 4 dead targets: the size-3 cluster's canonical member
+    // survives — the distilled medoid record is a delta against it
+    // (#37: compaction must not drop a base a live delta references),
+    // so the canonical stays as the medoid's base and the file keeps
+    // 6 records instead of 5.
     assert_eq!(report.pointers_removed, 3, "{report:?}");
-    assert_eq!(report.targets_removed, 4, "{report:?}");
-    assert_eq!(report.kept, 5, "{report:?}");
+    assert_eq!(report.targets_removed, 3, "{report:?}");
+    assert_eq!(report.kept, 6, "{report:?}");
     assert!(report.bytes_after < bytes_before, "{report:?}");
     let backup = report.backup.clone().expect("backup must exist");
     assert!(backup.exists());
@@ -911,7 +915,7 @@ fn dedup_compact_removes_pointers_and_targets_with_backup() {
     let saved = read_file(&backup).unwrap();
     let mut saved_ids: Vec<u64> = saved.records.iter().map(|r| r.id).collect();
     saved_ids.sort_unstable();
-    assert_eq!(saved_ids.len(), 7, "{saved_ids:?}");
+    assert_eq!(saved_ids.len(), 6, "{saved_ids:?}");
     // Every live record survives byte-identically (text + id).
     let after = read_file(&f).unwrap();
     let live_after: Vec<(u64, String)> = visible_records(&after.records, now_unix())
@@ -925,7 +929,7 @@ fn dedup_compact_removes_pointers_and_targets_with_backup() {
         .records
         .iter()
         .any(|r| r.is_forget_marker() && r.supersedes == 7));
-    assert_eq!(after.records.len(), 5);
+    assert_eq!(after.records.len(), 6);
     // A second compaction is a no-op and creates no new backup.
     let backups_before = compacted_backups(&f).len();
     let report2 = compact_merge_tombstones(&f).unwrap();

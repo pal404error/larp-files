@@ -215,7 +215,7 @@ pub struct SidecarHeader {
 }
 
 impl SidecarHeader {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SIDECAR_MAGIC);
         out.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
@@ -231,8 +231,9 @@ impl SidecarHeader {
 
     /// Parse a header at the start of `bytes`, returning the header and
     /// the offset just past it. None on bad magic, unsupported version,
-    /// or truncation.
-    fn decode(bytes: &[u8]) -> Option<(SidecarHeader, usize)> {
+    /// or truncation. `pub(crate)`: the v4 format stores the same
+    /// header as an embedding segment's meta.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<(SidecarHeader, usize)> {
         if bytes.len() < 9 || &bytes[0..4] != SIDECAR_MAGIC {
             return None;
         }
@@ -306,7 +307,10 @@ impl Sidecar {
         self.vectors.get(&id).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    fn encode(&self) -> Vec<u8> {
+    /// Encode the whole sidecar (header + entries, sorted by id).
+    /// Public so callers can measure the stored encoding (e.g. the
+    /// quantisation size ratios) without writing a `.vec` file.
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = self.header.encode();
         let mut ids: Vec<u64> = self.vectors.keys().copied().collect();
         ids.sort_unstable();
@@ -339,8 +343,9 @@ impl Sidecar {
 
     /// Parse a whole sidecar file. Err on bad magic, unsupported version,
     /// truncation, or a vector whose length disagrees with the header dim.
-    /// Callers treat Err as "stale, rebuild".
-    fn decode(bytes: &[u8]) -> Result<Sidecar, String> {
+    /// Callers treat Err as "stale, rebuild". `pub(crate)`: v4
+    /// embedding-segment blocks decode the same way.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Sidecar, String> {
         let (header, mut off) = SidecarHeader::decode(bytes)
             .ok_or_else(|| "bad sidecar header (magic/version/truncated)".to_string())?;
         let dim = header.dim as usize;
@@ -408,6 +413,50 @@ pub fn read_sidecar(path: &Path) -> Result<Option<Sidecar>, String> {
         Ok(bytes) => Ok(Some(Sidecar::decode(&bytes)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Load the vectors for a `.larp` file, wherever they live (#84):
+/// in-file embedding segments for v4, the `.vec` sidecar for v1–v3.
+/// Ok(None) when there are no vectors yet. A corrupt cache reads as
+/// None (the caller rebuilds), never as an error.
+pub fn load_vectors(path: &Path) -> Result<Option<Sidecar>, String> {
+    if crate::file_is_v4(path) {
+        crate::v4::read_vectors(path)
+    } else {
+        read_sidecar(&sidecar_path(path))
+    }
+}
+
+/// True when the stored vectors are fresh for this embedder and
+/// record count (#84): v4 compares model/dim/quant plus the stored
+/// source count against the record count (the file's own stat fields
+/// are unused for in-file vectors); v1–v3 use the `.vec` freshness
+/// check against the file's mtime/length/count.
+pub fn index_is_fresh(
+    path: &Path,
+    model_id: &str,
+    dim: usize,
+    quant: Quantisation,
+    record_count: usize,
+) -> bool {
+    match load_vectors(path).ok().flatten() {
+        Some(sc) => {
+            if crate::file_is_v4(path) {
+                sc.header.model_id == model_id
+                    && sc.header.dim as usize == dim
+                    && sc.header.quant == quant
+                    && sc.header.source_count == record_count as u64
+            } else {
+                match file_stat(path) {
+                    Ok((mtime_ns, len)) => {
+                        sc.is_fresh(model_id, dim, quant, mtime_ns, len, record_count as u64)
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+        None => false,
     }
 }
 
@@ -505,6 +554,11 @@ pub fn build_index(
     force: bool,
     quant: Quantisation,
 ) -> Result<IndexReport, String> {
+    // v4 files keep their vectors in-file (#84); the `.vec` path
+    // below is for v1–v3 files only.
+    if crate::file_is_v4(larp_path) {
+        return crate::v4::build_index_v4(larp_path, embedder, force, quant);
+    }
     let dim = embedder.dim();
     if dim == 0 || dim > u16::MAX as usize {
         return Err(format!("embedder dim out of range: {dim}"));
@@ -705,7 +759,9 @@ mod tests {
         let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert_eq!(report.total_records, 2);
         assert!(report.rebuilt);
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        // v4: the vectors live in the file itself — no `.vec` sidecar.
+        assert!(!sidecar_path(&f).exists());
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         // "short" -> 1 chunk; the long text (34 chars, 10-char chunks) -> 4.
         assert_eq!(sidecar.vectors_for(1).len(), 1);
         assert_eq!(sidecar.vectors_for(2).len(), 4);
@@ -722,7 +778,7 @@ mod tests {
         append_record(&f, rec("one")).unwrap();
         let embedder = StubEmbedder::new(4, 10);
         build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         let h = &sidecar.header;
         assert!(sidecar.is_fresh(
             "test/stub-embedder",
@@ -772,6 +828,36 @@ mod tests {
             h.source_len,
             h.source_count + 1
         ));
+        // v4 freshness (#84) is model/dim/quant + record count —
+        // mtime/length do not matter, so a rewrite that changes both
+        // (compact) leaves the index fresh, while an append (count
+        // change) or a different model makes it stale.
+        assert!(index_is_fresh(
+            &f,
+            "test/stub-embedder",
+            4,
+            Quantisation::Fp16,
+            1
+        ));
+        crate::compact(&f).unwrap();
+        assert!(index_is_fresh(
+            &f,
+            "test/stub-embedder",
+            4,
+            Quantisation::Fp16,
+            1
+        ));
+        assert!(!index_is_fresh(&f, "other/model", 4, Quantisation::Fp16, 1));
+        append_record(&f, rec("two")).unwrap();
+        // The stored source count (1) no longer matches the record
+        // count (2): stale.
+        assert!(!index_is_fresh(
+            &f,
+            "test/stub-embedder",
+            4,
+            Quantisation::Fp16,
+            2
+        ));
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(sidecar_path(&f));
     }
@@ -795,7 +881,7 @@ mod tests {
         assert_eq!(report.indexed, 1);
         assert!(!report.rebuilt);
         assert_eq!(embedder.calls.get(), 3);
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         assert_eq!(sidecar.vectors.len(), 3);
         // Force: full rebuild embeds everything again.
         let report = build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
@@ -828,7 +914,7 @@ mod tests {
         assert_eq!(report.indexed, 1);
         assert_eq!(report.reused, 2);
         assert_eq!(report.total_records, 3);
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         assert_eq!(sidecar.vectors.len(), 3);
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(sidecar_path(&f));
@@ -931,7 +1017,12 @@ mod tests {
     fn quantisation_changes_sidecar_size_fp16_half_int8_quarter() {
         // #33/#34: two 1-chunk vectors of dim 384 — fp32 ~3.1KB,
         // fp16 ~1.6KB, int8 ~0.8KB. The stub vectors are all 1.0, so
-        // they also survive both quantisations exactly.
+        // they also survive both quantisations exactly. The sizes are
+        // compared on the uncompressed sidecar encoding: in v4 the
+        // in-file embedding segments are zstd-compressed, and constant
+        // 1.0 vectors compress to nearly nothing at any quantisation,
+        // so the compressed segment sizes (report.sidecar_bytes)
+        // cannot show the ratio.
         let f = tmpfile("quant-sizes");
         append_record(
             &f,
@@ -944,22 +1035,15 @@ mod tests {
         )
         .unwrap();
         let embedder = StubEmbedder::new(384, 1000);
-        let fp32 = build_index(&f, &embedder, true, Quantisation::Fp32).unwrap();
-        let fp16 = build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
-        let int8 = build_index(&f, &embedder, true, Quantisation::Int8).unwrap();
-        assert!(
-            fp16.sidecar_bytes * 5 < fp32.sidecar_bytes * 3,
-            "fp16 {} vs fp32 {}",
-            fp16.sidecar_bytes,
-            fp32.sidecar_bytes
-        );
-        assert!(
-            int8.sidecar_bytes * 5 < fp16.sidecar_bytes * 3,
-            "int8 {} vs fp16 {}",
-            int8.sidecar_bytes,
-            fp16.sidecar_bytes
-        );
-        let sc = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        build_index(&f, &embedder, true, Quantisation::Fp32).unwrap();
+        let fp32 = load_vectors(&f).unwrap().unwrap().encode().len();
+        build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
+        let fp16 = load_vectors(&f).unwrap().unwrap().encode().len();
+        build_index(&f, &embedder, true, Quantisation::Int8).unwrap();
+        let int8 = load_vectors(&f).unwrap().unwrap().encode().len();
+        assert!(fp16 * 5 < fp32 * 3, "fp16 {fp16} vs fp32 {fp32}");
+        assert!(int8 * 5 < fp16 * 3, "int8 {int8} vs fp16 {fp16}");
+        let sc = load_vectors(&f).unwrap().unwrap();
         assert_eq!(sc.header.quant, Quantisation::Int8);
         assert_eq!(sc.vectors_for(1)[0], vec![1.0; 384]);
         assert_eq!(sc.vectors_for(2)[0], vec![1.0; 384]);
@@ -980,7 +1064,7 @@ mod tests {
         assert!(!report.rebuilt);
         assert_eq!(report.indexed, 0);
         assert_eq!(embedder.calls.get(), 1);
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         assert_eq!(sidecar.header.quant, Quantisation::Int8);
         // And now it IS fresh at int8.
         let report = build_index(&f, &embedder, false, Quantisation::Int8).unwrap();
@@ -1022,7 +1106,10 @@ mod tests {
         let embedder = StubEmbedder::new(4, 10);
         let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert!(report.rebuilt);
-        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        // The stale `.vec` is ignored (v4 keeps vectors in-file) and
+        // left on disk, not deleted.
+        assert!(sidecar_path(&f).exists());
+        let sidecar = load_vectors(&f).unwrap().unwrap();
         assert_eq!(sidecar.header.quant, Quantisation::Fp16);
         assert_eq!(sidecar.vectors_for(1)[0], vec![1.0; 4]);
         assert_eq!(sidecar.vectors_for(2)[0], vec![1.0; 4]);

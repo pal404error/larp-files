@@ -1,4 +1,15 @@
-# Semantic vectors in .larp (v1.4)
+# Semantic vectors in .larp (v1.4; v4 folds them in-file)
+
+**v4 (2.0.0):** embeddings live IN the `.larp` file as embedding segments
+(segment meta = the sidecar header below: model id, dim, quantisation),
+keyed by record id + chunk. `larp index` writes them into the file — no
+`.vec` is created for v4 files, and a v4 file without embeddings
+auto-indexes into the file on first semantic recall. Migrating a v3 file
+folds its `.vec` sidecar into the file; the stale `.vec` is left on disk
+and ignored afterwards. Everything below describes the v3 sidecar layout,
+which is still what v1–v3 files use — and what a v4 embedding segment's
+meta + block payloads encode (each block payload is one sidecar encoding
+of a subset of entries).
 
 The `.larp` format itself is untouched by semantic recall. All vectors live
 in a rebuildable sidecar file next to the memory file, so a lost or corrupt

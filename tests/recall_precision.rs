@@ -6,6 +6,7 @@
 //! `recall_budget.rs`: run the model-dependent part only when a model
 //! dir is configured here.
 
+use larp_memory::v4::embedding_bytes;
 use larp_memory::{
     append_record, best_chunk, mmr_reorder, now_unix, query_record_cap, read_file, recall_with,
     recency_factor, split_chunks, top_returned_ids, type_salience_multiplier, word_set_jaccard,
@@ -676,8 +677,10 @@ fn chunk_recall_returns_only_the_best_chunk() {
 
 #[test]
 fn two_pass_recall_skips_the_semantic_leg_on_a_bm25_hit() {
-    // #16: on a keyword query BM25 finds the record, so no `.vec`
-    // sidecar is created and the result equals the BM25-only recall.
+    // #16: on a keyword query BM25 finds the record, so no vector
+    // index is built and the result equals the BM25-only recall.
+    // (v4: the index lives in the file, so "no index" means zero
+    // in-file embedding bytes, not a missing `.vec` file.)
     let f = tmpfile("twopass");
     for text in [
         "client will not pay the outstanding invoice",
@@ -686,7 +689,7 @@ fn two_pass_recall_skips_the_semantic_leg_on_a_bm25_hit() {
     ] {
         assert!(cli(&f, &["append", text]).0);
     }
-    assert!(!vec_file(&f).exists());
+    assert_eq!(embedding_bytes(&f), 0);
     let (ok, plain) = cli(&f, &["recall", "outstanding invoice"]);
     assert!(ok, "{plain}");
     assert!(plain.contains("outstanding invoice"), "{plain}");
@@ -696,21 +699,22 @@ fn two_pass_recall_skips_the_semantic_leg_on_a_bm25_hit() {
     );
     assert!(ok, "{out}");
     assert_eq!(out, plain, "two-pass with a BM25 hit == BM25-only recall");
-    assert!(
-        !vec_file(&f).exists(),
-        "two-pass must not build the sidecar on a BM25 hit"
+    assert_eq!(
+        embedding_bytes(&f),
+        0,
+        "two-pass must not build the index on a BM25 hit"
     );
     let (_, out) = cli(&f, &["recall", "--two-pass", "outstanding invoice"]);
     assert!(out.contains("--two-pass needs --semantic"), "{out}");
     // On a paraphrase BM25 misses, the semantic leg runs and finds it
-    // (and the sidecar appears). Needs the model; without one the leg
-    // cannot run, so this half is skipped there.
+    // (and the in-file index appears). Needs the model; without one
+    // the leg cannot run, so this half is skipped there.
     if model_dir().is_some() {
         let (ok, out) = cli(&f, &["recall", "--semantic", "--two-pass", "unpaid bill"]);
         assert!(ok, "{out}");
         assert!(out.contains("outstanding invoice"), "{out}");
         assert!(
-            vec_file(&f).exists(),
+            embedding_bytes(&f) > 0,
             "semantic leg must index on a BM25 miss"
         );
     }

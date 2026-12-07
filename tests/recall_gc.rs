@@ -321,12 +321,14 @@ fn full_recall_cost_is_sum_of_live_token_estimates() {
 #[test]
 fn stats_warns_over_threshold_and_not_under() {
     let f = tmpfile("budget-warn");
-    // Three ~15000-char records: ~3751 tokens each, ~11253 total —
-    // over the 10000 default threshold.
+    // Three ~17500-char records: ~4150 tokens each by exact count,
+    // ~12450 total — over the 10000 default threshold. (The exact
+    // count is lower than chars/4 on this repetitive filler, so the
+    // fixture is sized with margin; #82 stores the exact count.)
     for i in 0..3 {
         let text = format!(
             "Long budget fact number {i} about rust programming. {}",
-            "filler sentence about the roadmap and the launch plan. ".repeat(250)
+            "filler sentence about the roadmap and the launch plan. ".repeat(320)
         );
         append_record(&f, rec(RecordType::Fact, &text, 0.9)).unwrap();
     }

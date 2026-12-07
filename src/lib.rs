@@ -1,9 +1,17 @@
-//! .larp — agent memory file format (v0.3).
+//! .larp — agent memory file format (v0.4).
 //!
 //! Layout: header (`LARP` magic + u16 version + u16 reserved) followed by
-//! append-only frames.
+//! a manifest slot and append-only segments of 4 KiB blocks.
 //!
-//! Format v3 frames (writers always emit v3):
+//! Format v4 (writers always emit v4): see SPEC.md for the full layout —
+//! header, manifest slot (segment table + tag table, CRC + generation),
+//! segments (`SEGM` header + blocks), blocks (`BLCK` header + CRC +
+//! zstd-compressed frames), and v4 frames/records (presence flags,
+//! tag bitmap, stored token counts, summaries, delta corrections).
+//! The reader accepts v1, v2, v3, and v4. Appending to a v1/v2/v3 file
+//! migrates it to v4.
+//!
+//! Format v3 frames (read-only now):
 //! `[payload_len uvarint][crc32 u32 LE][id uvarint][flags u8][payload]`
 //! where flags bit 0 means zstd-compressed; when compression would not
 //! shrink a payload it is stored raw instead. The CRC covers the id bytes,
@@ -36,6 +44,7 @@
 
 pub mod embed;
 pub mod sidecar;
+pub mod v4;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -44,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAGIC: &[u8; 4] = b"LARP";
-pub const FORMAT_VERSION: u16 = 3;
+pub const FORMAT_VERSION: u16 = 4;
 /// Oldest format version the reader still accepts.
 pub const MIN_READER_VERSION: u16 = 1;
 /// Refuse to decompress a single record beyond this (zip-bomb guard).
@@ -211,6 +220,26 @@ pub struct Record {
     pub tags: Vec<String>,
     /// Extensible key/value metadata (v3 only; empty on v1/v2 records).
     pub meta: Vec<(String, String)>,
+    /// #82 (v4 only): token count of the record's FULL text, computed
+    /// at write time with the exact tokenizer when available, else
+    /// chars/4 + 1. `None` on v1/v2/v3 records (no stored count).
+    /// Recall and the ledger use this instead of recomputing.
+    pub stored_tokens: Option<usize>,
+    /// #83 (v4 only): the record's inline summary (TL;DR / episode
+    /// lead / first line), stored explicitly in the frame. `None`
+    /// when the record has no summary (short records, v1/v2/v3
+    /// records without lead/TL;DR metadata).
+    pub summary: Option<String>,
+    /// #83: true when this record's full text lives in the v4
+    /// cold-text segment and this in-memory copy holds only the
+    /// inline summary (a summary-mode read). Writers refuse such
+    /// records, so a summary read can never silently drop full text
+    /// on a rewrite.
+    pub cold_text: bool,
+    /// #37 (v4 only): true when this record was stored as a delta
+    /// frame against the record it supersedes. Compaction uses it
+    /// to retain delta bases (see [`delta_base_ids`]).
+    pub is_delta: bool,
 }
 
 impl Record {
@@ -233,6 +262,10 @@ impl Record {
             text,
             tags: Vec::new(),
             meta: Vec::new(),
+            stored_tokens: None,
+            summary: None,
+            cold_text: false,
+            is_delta: false,
         }
     }
 
@@ -245,17 +278,22 @@ impl Record {
     }
 
     /// Rough token estimate for budgeting: ~4 chars per token.
+    /// #82: a v4 record's stored count (exact tokenizer at write
+    /// time when available) wins over the recomputation.
     pub fn est_tokens(&self) -> usize {
-        self.text.chars().count().div_ceil(4) + 1
+        self.stored_tokens
+            .unwrap_or_else(|| self.text.chars().count().div_ceil(4) + 1)
     }
 
     /// Token estimate when the text is shown capped at `max_chars`
     /// characters (see [`display_text`]). `None` means uncapped.
+    /// #82: uncapped, a stored count wins; capped, the cap governs
+    /// (the stored count is for the whole text, not the shown part).
     pub fn est_tokens_capped(&self, max_chars: Option<usize>) -> usize {
         let n = self.text.chars().count();
         match max_chars {
             Some(cap) if n > cap => cap.div_ceil(4) + 1 + TRUNCATION_MARKER_TOKENS,
-            _ => n.div_ceil(4) + 1,
+            _ => self.stored_tokens.unwrap_or_else(|| n.div_ceil(4) + 1),
         }
     }
 
@@ -552,6 +590,23 @@ impl TokenCounter {
             Some(n) => n,
             None => text.chars().count().div_ceil(4),
         }
+    }
+}
+
+/// Token count to STORE at write time (#82): the exact count when the
+/// bundled tokenizer is available and the text is short enough to
+/// tokenize quickly, else the chars/4 estimate. The exact tokenizer
+/// (BPE) is superlinear on very long inputs — measured 2026-12-08:
+/// 1M chars of prose 5.4s, 'a'×1M 4.2s — so tokenizing a 15 MiB
+/// record at write time would take minutes. Above 16 KiB the stored
+/// count is the estimate (SPEC.md documents the stored count as an
+/// estimate in that case); normal records are far below the bound,
+/// so their stored count is exact.
+pub(crate) fn stored_token_count(text: &str) -> usize {
+    if text.len() <= 16 * 1024 {
+        token_counter().count(text)
+    } else {
+        estimate_tokens(text)
     }
 }
 
@@ -1002,6 +1057,10 @@ fn decode_record_legacy(payload: &[u8]) -> Option<Record> {
         text,
         tags: Vec::new(),
         meta: Vec::new(),
+        stored_tokens: None,
+        summary: None,
+        cold_text: false,
+        is_delta: false,
     })
 }
 
@@ -1064,15 +1123,11 @@ fn decode_record_v3(payload: &[u8], id: u64) -> Option<Record> {
         text,
         tags,
         meta,
+        stored_tokens: None,
+        summary: None,
+        cold_text: false,
+        is_delta: false,
     })
-}
-
-fn header_bytes() -> Vec<u8> {
-    let mut header = Vec::with_capacity(8);
-    header.extend_from_slice(MAGIC);
-    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header.extend_from_slice(&[0u8, 0u8]);
-    header
 }
 
 /// Compression level by record type (#32): cold episodes get zstd 19,
@@ -1095,6 +1150,10 @@ pub fn compression_level(rtype: RecordType) -> i32 {
 /// log-like, 8 MB far-apart and 16 MB far-apart corpora it is 2.8–14.5%
 /// worse than plain level 3 in one-shot compression, where the window
 /// already spans the input.
+///
+/// Test-only since v4: the writer emits v4, and the v3 compressor
+/// survives only for the v3 frame encoder used by the tests below.
+#[cfg(test)]
 fn compress_payload(payload: &[u8], level: i32, dict: Option<&[u8]>) -> Result<Vec<u8>, String> {
     match dict {
         Some(d) => {
@@ -1112,10 +1171,15 @@ fn compress_payload(payload: &[u8], level: i32, dict: Option<&[u8]>) -> Result<V
 /// compressed with a dictionary carries its dict id in the zstd header,
 /// so the reader knows to load it — the `.larp` format itself is
 /// unchanged (no SPEC change, no version bump).
+///
+/// Test-only since v4: the writer emits v4, and the v3 encoder survives
+/// only for the v3 round-trip / migration tests below.
+#[cfg(test)]
 fn encode_frame_v3(r: &Record) -> Result<Vec<u8>, String> {
     encode_frame_v3_with(r, None)
 }
 
+#[cfg(test)]
 fn encode_frame_v3_with(r: &Record, dict: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let payload = encode_record_v3(r);
     // The reader rejects any record decoding beyond MAX_RECORD_BYTES and
@@ -1253,10 +1317,46 @@ pub fn train_dict(path: &Path, force: bool) -> Result<DictReport, String> {
     }
     let mut samples = Vec::new();
     let mut sizes = Vec::with_capacity(data.records.len());
-    for r in &data.records {
-        let payload = encode_record_v3(r);
-        sizes.push(payload.len());
-        samples.extend_from_slice(&payload);
+    if data.version == 4 {
+        // v4 payloads (presence-flag frames, tag bitmaps, delta
+        // middles) — the dictionary must train on what v4 blocks
+        // actually contain, not on v3 payloads. The tag table is
+        // rebuilt first-seen over the records, as the writer does.
+        let mut tags: Vec<String> = Vec::new();
+        for r in &data.records {
+            for t in &r.tags {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+        }
+        let by_id: HashMap<u64, &Record> = data.records.iter().map(|r| (r.id, r)).collect();
+        for r in &data.records {
+            let base = if r.rtype == RecordType::Correction && r.supersedes != 0 {
+                by_id.get(&r.supersedes).map(|b| b.text.as_str())
+            } else {
+                None
+            };
+            let enc = crate::v4::encode_record_v4(r, &tags, base)?;
+            let payload = crate::v4::frame_payload(&enc.frame)
+                .ok_or_else(|| "bad v4 frame while sampling".to_string())?;
+            sizes.push(payload.len());
+            samples.extend_from_slice(payload);
+            // A split record's full text lives in the cold-text
+            // segment (a block like any other); include it so the
+            // dictionary covers those bytes too.
+            if let Some((_, text)) = &enc.text_entry {
+                let entry = crate::v4::encode_text_entry(r.id, text);
+                sizes.push(entry.len());
+                samples.extend_from_slice(&entry);
+            }
+        }
+    } else {
+        for r in &data.records {
+            let payload = encode_record_v3(r);
+            sizes.push(payload.len());
+            samples.extend_from_slice(&payload);
+        }
     }
     let sample_bytes = samples.len();
     if sample_bytes < DICT_MIN_SAMPLE_BYTES {
@@ -1341,6 +1441,30 @@ fn decompress_capped_with(data: &[u8], dict: Option<&[u8]>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// One block a v4 read skipped (#87): its file offset, byte length
+/// (header + stored bytes) and why. The bytes are saved to a
+/// `<file>.torn-<ts>-blk<offset>` file first (see [`FileData::torn_saved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedBlock {
+    pub offset: u64,
+    pub len: u32,
+    pub reason: String,
+}
+
+/// Options for [`read_file_with`]. The defaults (both false) are the
+/// historic `read_file` behaviour: hot records, full texts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOptions {
+    /// v4: include records from cold-archive segments, returned in
+    /// [`FileData::cold`] (and counted in `cold_records` either way).
+    pub include_cold: bool,
+    /// v4: summary-only read (#83) — never opens full-text segments,
+    /// so recall never decompresses the cold text. Records whose full
+    /// text was not loaded come back with `cold_text: true` and
+    /// `text` holding the inline summary.
+    pub summaries_only: bool,
+}
+
 pub struct FileData {
     pub version: u16,
     pub records: Vec<Record>,
@@ -1349,11 +1473,41 @@ pub struct FileData {
     /// Byte offset just past the last valid frame (== file length when
     /// not torn). Appends truncate back to this offset when torn is true.
     pub good_len: usize,
+    /// v4: records from cold-archive segments, only when read with
+    /// `include_cold` (empty otherwise — cold records never leak into
+    /// `records`, so default recall never sees them).
+    pub cold: Vec<Record>,
+    /// v4: blocks skipped for a bad CRC or undecodable frames (#87).
+    pub skipped_blocks: Vec<SkippedBlock>,
+    /// v4: records in cold-archive segments, whether or not they were
+    /// read (from the manifest's record counts).
+    pub cold_records: usize,
+    /// v4: segments adopted by scanning past the manifest's coverage
+    /// (a crash between the segment write and the manifest update).
+    pub recovered_segments: usize,
+    /// v4: true when the manifest failed its CRC/length check and was
+    /// rebuilt by scanning segment headers.
+    pub manifest_torn: bool,
+    /// v4: where skipped blocks' bytes were saved on this read
+    /// (`<file>.torn-<ts>-blk<offset>`, one per skipped block).
+    pub torn_saved: Vec<PathBuf>,
+    /// v4: segments in the file (manifest entries plus adopted ones).
+    pub segments: usize,
 }
 
 /// Read all records from a file. Accepts format v1 (raw payloads), v2
-/// (zstd payloads), and v3 (varint frames, compressed or raw payloads).
+/// (zstd payloads), v3 (varint frames, compressed or raw payloads) and
+/// v4 (block-compressed segments, see SPEC.md). Hot records only, full
+/// texts — the historic behaviour; see [`read_file_with`] for the v4
+/// cold/summary options.
 pub fn read_file(path: &Path) -> Result<FileData, String> {
+    read_file_with(path, ReadOptions::default())
+}
+
+/// As [`read_file`], with the v4 options from [`ReadOptions`]
+/// (cold-archive segments, summary-only reads). On v1/v2/v3 files the
+/// options are inert (there are no cold segments and no split texts).
+pub fn read_file_with(path: &Path, opts: ReadOptions) -> Result<FileData, String> {
     let mut bytes = Vec::new();
     match File::open(path) {
         Ok(mut f) => {
@@ -1365,6 +1519,13 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
                 records: Vec::new(),
                 torn: false,
                 good_len: 0,
+                cold: Vec::new(),
+                skipped_blocks: Vec::new(),
+                cold_records: 0,
+                recovered_segments: 0,
+                manifest_torn: false,
+                torn_saved: Vec::new(),
+                segments: 0,
             });
         }
         Err(e) => return Err(e.to_string()),
@@ -1375,13 +1536,23 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
             records: Vec::new(),
             torn: false,
             good_len: 0,
+            cold: Vec::new(),
+            skipped_blocks: Vec::new(),
+            cold_records: 0,
+            recovered_segments: 0,
+            manifest_torn: false,
+            torn_saved: Vec::new(),
+            segments: 0,
         });
     }
     if bytes.len() < 8 || &bytes[0..4] != MAGIC {
         return Err("not a .larp file (bad magic)".to_string());
     }
     let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-    if !(MIN_READER_VERSION..=FORMAT_VERSION).contains(&version) {
+    if version == 4 {
+        return crate::v4::read_v4(path, &bytes, opts);
+    }
+    if !(MIN_READER_VERSION..=3).contains(&version) {
         return Err(format!("unsupported .larp format version: {version}"));
     }
     // The file's shared dictionary (#31), when one exists: v3 frames
@@ -1522,74 +1693,14 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
         records,
         torn,
         good_len,
+        cold: Vec::new(),
+        skipped_blocks: Vec::new(),
+        cold_records: 0,
+        recovered_segments: 0,
+        manifest_torn: false,
+        torn_saved: Vec::new(),
+        segments: 0,
     })
-}
-
-/// Scan only v3 frame headers (CRC-checked, no decompression, no decoding).
-/// Returns (highest good record id, good_len, torn). Used by the fast append
-/// path so appending no longer re-reads and unpacks the whole file.
-///
-/// The *highest* id, not the last one: imports preserve non-colliding ids,
-/// so frames are not always in id order. Using the last frame's id made
-/// later appends reuse ids that already existed.
-fn scan_v3_headers(bytes: &[u8]) -> (u64, usize, bool) {
-    let mut max_id = 0u64;
-    let mut off = 8usize;
-    let mut good_len = 8usize;
-    let mut torn = false;
-    while off < bytes.len() {
-        let mut p = off;
-        let len = match get_uvarint(bytes, &mut p) {
-            Some(v) => v as usize,
-            None => {
-                torn = true;
-                break;
-            }
-        };
-        if bytes.len() - p < 4 {
-            torn = true;
-            break;
-        }
-        let crc = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
-        p += 4;
-        let id_start = p;
-        let id = match get_uvarint(bytes, &mut p) {
-            Some(v) => v,
-            None => {
-                torn = true;
-                break;
-            }
-        };
-        let flags = match bytes.get(p) {
-            Some(b) => *b,
-            None => {
-                torn = true;
-                break;
-            }
-        };
-        p += 1;
-        if flags & !FLAG_COMPRESSED != 0 {
-            torn = true;
-            break;
-        }
-        if bytes.len() - p < len {
-            torn = true;
-            break;
-        }
-        let stored = &bytes[p..p + len];
-        let mut crc_data = Vec::with_capacity((p - id_start) + 1 + len);
-        crc_data.extend_from_slice(&bytes[id_start..p - 1]);
-        crc_data.push(flags);
-        crc_data.extend_from_slice(stored);
-        if crc32(&crc_data) != crc {
-            torn = true;
-            break;
-        }
-        max_id = max_id.max(id);
-        off = p + len;
-        good_len = off;
-    }
-    (max_id, good_len, torn)
 }
 
 /// The id after `max_id`, or an error once the id space is exhausted
@@ -1701,20 +1812,72 @@ pub fn write_file(path: &Path, records: &[Record]) -> Result<(), String> {
     write_file_inner(path, records)
 }
 
+/// Rewrite the whole file in v4 format with exactly these records.
+/// Locked: callers must not hold the lock already (see write_file_inner).
+/// Cold records and in-file vectors from the existing file are
+/// preserved (vectors filtered to the surviving ids), so a rewrite
+/// never drops the cold archive or the index.
 fn write_file_inner(path: &Path, records: &[Record]) -> Result<(), String> {
+    let (cold, vectors) = preserved_parts(path, records, &[])?;
     let dict = load_dict(path);
-    let mut bytes = header_bytes();
-    for r in records {
-        bytes.extend_from_slice(&encode_frame_v3_with(r, dict.as_deref())?);
-    }
+    let bytes = crate::v4::build_file_bytes(records, &cold, vectors.as_ref(), 0, dict.as_deref())?;
     write_bytes_atomic(path, &bytes)
 }
 
+/// Rewrite the whole file in v4 with exactly these hot records and
+/// these cold records (#90). Vectors from the existing file are
+/// preserved, filtered to the surviving ids.
+fn write_file_split(path: &Path, hot: &[Record], cold: &[Record]) -> Result<(), String> {
+    let (_, vectors) = preserved_parts(path, hot, cold)?;
+    let dict = load_dict(path);
+    let bytes = crate::v4::build_file_bytes(hot, cold, vectors.as_ref(), 0, dict.as_deref())?;
+    write_bytes_atomic(path, &bytes)
+}
+
+/// Cold records + in-file vectors to carry across a whole-file
+/// rewrite: the existing file's cold records (empty for v1–v3), and
+/// its vectors — in-file for v4, or the `.vec` sidecar folded in for
+/// v1–v3 (the stale `.vec` stays on disk, ignored afterwards) —
+/// filtered to the ids that survive the rewrite. The surviving
+/// vectors' `source_count` is reset to the hot record count, which
+/// is what the index-freshness check compares against.
+fn preserved_parts(
+    path: &Path,
+    hot: &[Record],
+    cold: &[Record],
+) -> Result<(Vec<Record>, Option<crate::sidecar::Sidecar>), String> {
+    let existing = read_file_with(
+        path,
+        ReadOptions {
+            include_cold: true,
+            summaries_only: false,
+        },
+    )?;
+    let mut vectors = crate::v4::read_vectors(path)
+        .ok()
+        .flatten()
+        .or_else(|| crate::v4::fold_sidecar(path));
+    if let Some(sc) = &mut vectors {
+        let keep: HashSet<u64> = hot
+            .iter()
+            .map(|r| r.id)
+            .chain(cold.iter().map(|r| r.id))
+            .collect();
+        sc.vectors.retain(|id, _| keep.contains(id));
+        sc.header.source_count = hot.len() as u64;
+        if sc.vectors.is_empty() {
+            vectors = None;
+        }
+    }
+    Ok((existing.cold, vectors))
+}
+
 /// Append a record, assigning the next id. Creates the file (with header)
-/// if it does not exist yet. Appending to a v1/v2 file migrates the whole
-/// file to v3 (a torn tail, if any, is dropped — it was already
-/// unrecoverable). A torn v3 tail is truncated to the last good frame
-/// first, so the new record is reachable and ids never repeat.
+/// if it does not exist yet. Appending to a v1/v2/v3 file migrates the whole
+/// file to v4 (a torn tail, if any, is dropped — it was already
+/// unrecoverable — and an existing `.vec` sidecar is folded into the
+/// file). A torn v4 tail is truncated to the last good segment first, so
+/// the new record is reachable and ids never repeat.
 /// Rejects non-finite salience and blank text: both used to corrupt
 /// later reads (NaN salience crashed recall's sort).
 /// The text is normalised first (see [`normalise_text`]), so both the
@@ -1740,13 +1903,8 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let dict = load_dict(path);
     if raw.is_empty() {
-        record.id = 1;
-        let mut bytes = header_bytes();
-        bytes.extend_from_slice(&encode_frame_v3_with(&record, dict.as_deref())?);
-        write_bytes_atomic(path, &bytes)?;
-        return Ok(1);
+        return crate::v4::append_v4(path, record);
     }
     if raw.len() < 8 || &raw[0..4] != MAGIC {
         return Err("not a .larp file (bad magic)".to_string());
@@ -1755,36 +1913,12 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
     if !(MIN_READER_VERSION..=FORMAT_VERSION).contains(&version) {
         return Err(format!("unsupported .larp format version: {version}"));
     }
-    if version == FORMAT_VERSION {
-        let (max_id, good_len, torn) = scan_v3_headers(&raw);
-        if torn {
-            // Cut back to the last good frame before appending, so the
-            // new record is readable and its id does not collide. The cut
-            // bytes are saved to `<file>.torn-<ts>` first (LARP-10): the
-            // bad frame may sit in the middle of the file, with valid
-            // records after it that a repair tool could still recover.
-            save_removed_tail(path, &raw[good_len..])?;
-            let f = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| e.to_string())?;
-            f.set_len(good_len as u64).map_err(|e| e.to_string())?;
-            f.sync_data().map_err(|e| e.to_string())?;
-        }
-        let next_id = next_record_id(max_id)?;
-        record.id = next_id;
-        let frame = encode_frame_v3_with(&record, dict.as_deref())?;
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&frame).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-        f.sync_data().map_err(|e| e.to_string())?;
-        return Ok(next_id);
+    if version == 4 {
+        return crate::v4::append_v4(path, record);
     }
-    // v1/v2: full read, then rewrite everything as v3 (torn tail dropped,
-    // after saving it next to the file).
+    // v1/v2/v3: full read, then rewrite everything as v4 (torn tail
+    // dropped, after saving it next to the file; an existing `.vec`
+    // sidecar is folded into the file by `write_file_inner`).
     let data = read_file(path)?;
     if data.torn && data.good_len < raw.len() {
         save_removed_tail(path, &raw[data.good_len..])?;
@@ -2561,10 +2695,24 @@ fn fill_budget<'a>(
             s.chunk = Some(best);
         }
         let shown = picked_display_text(&s, opts.truncate);
-        let t = if counter.is_exact() {
+        // #82: a stored count replaces recomputation when the shown
+        // text is the whole text (no chunk, no cap cut it short).
+        // The stored count is the full-text count from write time,
+        // so the tally is the full-text tally even in summary mode —
+        // the same rule the CLI receipt has always used.
+        let t = if s.chunk.is_some() {
+            if counter.is_exact() {
+                counter.count(&shown)
+            } else {
+                estimate_tokens(&shown)
+            }
+        } else if let Some(stored) = s.record.stored_tokens {
+            match cap {
+                Some(c) if s.record.text.chars().count() > c => s.record.est_tokens_capped(cap),
+                _ => stored,
+            }
+        } else if counter.is_exact() {
             counter.count(&shown)
-        } else if s.chunk.is_some() {
-            estimate_tokens(&shown)
         } else {
             s.record.est_tokens_capped(cap)
         };
@@ -3757,9 +3905,37 @@ pub struct DedupDryRun {
 
 /// Tokens one record costs in a recall: the exact count when the
 /// bundled tokenizer is available, else the chars/4 estimate
-/// ([`Record::est_tokens`]).
+/// ([`Record::est_tokens`]). #82: a v4 record's stored count (the
+/// full-text count from write time) wins over recomputing.
 pub fn record_recall_tokens(record: &Record) -> usize {
-    token_counter().count(&record.text)
+    record
+        .stored_tokens
+        .unwrap_or_else(|| token_counter().count(&record.text))
+}
+
+/// True when the file at `path` is a v4 file (reads only the 8-byte
+/// header; a missing or unreadable file reads as "not v4").
+pub fn file_is_v4(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            bytes.len() >= 8
+                && &bytes[0..4] == MAGIC
+                && u16::from_le_bytes(bytes[4..6].try_into().unwrap()) == 4
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ids of records that are the base of a live delta frame (#37): the
+/// supersedes targets of live records stored as deltas. Compaction
+/// must never drop these — a delta without its base cannot be
+/// reconstructed.
+pub fn delta_base_ids(records: &[Record], now: i64) -> HashSet<u64> {
+    live_records(records, now)
+        .iter()
+        .filter(|r| r.is_delta && r.supersedes != 0)
+        .map(|r| r.supersedes)
+        .collect()
 }
 
 /// Compute a [`DedupDryRun`] without touching the file (#29).
@@ -3921,7 +4097,18 @@ pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
     let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let data = read_file(path)?;
     let now = now_unix();
-    let remove = merge_tombstone_removal(&data.records, now);
+    let mut remove = merge_tombstone_removal(&data.records, now);
+    // #37: a live delta's base must survive compaction (the delta
+    // reconstructs from it). Keep the base AND the merge pointer
+    // that points at it — removing the pointer alone would revive
+    // the target, so the whole pointer+target pair stays.
+    let bases = delta_base_ids(&data.records, now);
+    remove.retain(|id| !bases.contains(id));
+    for r in &data.records {
+        if r.is_merge_pointer() && bases.contains(&r.supersedes) {
+            remove.remove(&r.id);
+        }
+    }
     let pointers_removed = data
         .records
         .iter()
@@ -3941,10 +4128,8 @@ pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
         .iter()
         .filter(|r| remove.contains(&r.id))
         .collect();
-    let mut backup_bytes = header_bytes();
-    for r in &removed {
-        backup_bytes.extend_from_slice(&encode_frame_v3(r)?);
-    }
+    let removed_owned: Vec<Record> = removed.iter().map(|r| (*r).clone()).collect();
+    let backup_bytes = crate::v4::build_file_bytes(&removed_owned, &[], None, 0, None)?;
     let backup = save_sibling_backup(path, "compacted", &backup_bytes)?;
     let kept: Vec<Record> = data
         .records
@@ -3981,10 +4166,8 @@ pub fn compact_merge_tombstones(path: &Path) -> Result<CompactReport, String> {
 /// the eviction steps that must keep a readable copy of what they
 /// removed (`forget-below` #73).
 fn save_sibling_larp(path: &Path, tag: &str, records: &[&Record]) -> Result<PathBuf, String> {
-    let mut bytes = header_bytes();
-    for r in records {
-        bytes.extend_from_slice(&encode_frame_v3(r)?);
-    }
+    let owned: Vec<Record> = records.iter().map(|r| (*r).clone()).collect();
+    let bytes = crate::v4::build_file_bytes(&owned, &[], None, 0, None)?;
     let base = format!("{}.{}-{}.larp", path.display(), tag, now_unix());
     for n in 0..100u32 {
         let candidate = if n == 0 {
@@ -4359,6 +4542,22 @@ pub fn archive_paths(path: &Path) -> Vec<PathBuf> {
 pub fn read_archives(path: &Path) -> Vec<Record> {
     let mut seen: HashSet<u64> = HashSet::new();
     let mut out: Vec<Record> = Vec::new();
+    // #90: the main file's cold segment is the newest archive — its
+    // records come first; the `<file>.archive-*.larp` files follow.
+    // A record in both places is returned once (the cold copy wins).
+    if let Ok(data) = read_file_with(
+        path,
+        ReadOptions {
+            include_cold: true,
+            summaries_only: false,
+        },
+    ) {
+        for r in data.cold {
+            if seen.insert(r.id) {
+                out.push(r);
+            }
+        }
+    }
     for ap in archive_paths(path) {
         if let Ok(data) = read_file(&ap) {
             for r in data.records {
@@ -4531,6 +4730,8 @@ pub struct GcReport {
     pub archived: usize,
     /// Archive file, if the `--keep` step archived anything.
     pub archive_path: Option<PathBuf>,
+    /// Records moved to the cold segment by this run (#90).
+    pub cold_moved: usize,
     /// Live records left in the file.
     pub kept_live: usize,
     /// File bytes before / after.
@@ -4584,6 +4785,113 @@ fn gc_tokens_saved_estimate(records: &[Record], now: i64) -> usize {
 /// zero-credit gate (recalls since creation) never fires on a summary
 /// this run just created, and compaction finds no tombstone left.
 /// `--dry-run` reports the same numbers without changing anything.
+/// What a cold move did (#90).
+pub struct ColdReport {
+    /// Hot records moved to the cold segment.
+    pub moved: usize,
+    /// Their ids, ascending.
+    pub moved_ids: Vec<u64>,
+}
+
+/// Move records older than a year into the cold segment (#90), where
+/// default recall never looks. A record moves only with its whole
+/// supersession chain, and only when EVERY member of the chain is
+/// older than a year — otherwise hot-only liveness would be wrong
+/// (a live correction in the hot file could not supersede a cold
+/// target, and a cold killer could not be revived by a hot forget).
+/// Records already cold stay cold. Idempotent: a second run moves 0.
+/// `dry_run` predicts without writing.
+pub fn move_old_to_cold(path: &Path, dry_run: bool) -> Result<ColdReport, String> {
+    let _guard = acquire_lock(path)?;
+    let data = read_file_with(
+        path,
+        ReadOptions {
+            include_cold: true,
+            summaries_only: false,
+        },
+    )?;
+    let now = now_unix();
+    let cutoff = now - crate::v4::COLD_AGE_DAYS * 86400;
+    // Undirected supersession graph over all records (hot + cold):
+    // edges between a correction and its target.
+    let all: Vec<&Record> = data.records.iter().chain(data.cold.iter()).collect();
+    let by_id: HashMap<u64, &Record> = all.iter().map(|r| (r.id, *r)).collect();
+    let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
+    for r in &all {
+        if r.rtype == RecordType::Correction && r.supersedes != 0 {
+            edges.entry(r.id).or_default().push(r.supersedes);
+            edges.entry(r.supersedes).or_default().push(r.id);
+        }
+    }
+    let hot_ids: HashSet<u64> = data.records.iter().map(|r| r.id).collect();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut moved_ids: Vec<u64> = Vec::new();
+    for r in &all {
+        if seen.contains(&r.id) {
+            continue;
+        }
+        // One connected component (one supersession chain).
+        let mut comp: Vec<u64> = Vec::new();
+        let mut stack = vec![r.id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            comp.push(id);
+            if let Some(ns) = edges.get(&id) {
+                for n in ns {
+                    if !seen.contains(n) {
+                        stack.push(*n);
+                    }
+                }
+            }
+        }
+        // The chain moves only when every member is older than a
+        // year (a missing member — a dangling supersedes — cannot
+        // block the move).
+        let all_old = comp.iter().all(|id| {
+            by_id
+                .get(id)
+                .map(|rec| rec.timestamp < cutoff)
+                .unwrap_or(true)
+        });
+        if all_old {
+            for id in comp {
+                if hot_ids.contains(&id) {
+                    moved_ids.push(id);
+                }
+            }
+        }
+    }
+    moved_ids.sort_unstable();
+    if dry_run || moved_ids.is_empty() {
+        return Ok(ColdReport {
+            moved: moved_ids.len(),
+            moved_ids,
+        });
+    }
+    let moved_set: HashSet<u64> = moved_ids.iter().copied().collect();
+    let hot: Vec<Record> = data
+        .records
+        .iter()
+        .filter(|r| !moved_set.contains(&r.id))
+        .cloned()
+        .collect();
+    let mut cold: Vec<Record> = data.cold.clone();
+    cold.extend(
+        data.records
+            .iter()
+            .filter(|r| moved_set.contains(&r.id))
+            .cloned(),
+    );
+    cold.sort_by_key(|r| r.id);
+    write_file_split(path, &hot, &cold)?;
+    Ok(ColdReport {
+        moved: moved_ids.len(),
+        moved_ids,
+    })
+}
+
 pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String> {
     let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let before = read_file(path)?;
@@ -4610,6 +4918,7 @@ pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String>
             })
             .count();
         let tombstones = merge_tombstone_removal(&before.records, now).len();
+        let cold = move_old_to_cold(path, true)?;
         // Predicted live count after the run, computed on the
         // pre-run file: dedup folds each cluster to one live record
         // (net -superseded +distilled); aged summarisation replaces
@@ -4642,6 +4951,7 @@ pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String>
             zero_credit_forgotten: zero_ids.len(),
             tombstones_removed: tombstones,
             archived,
+            cold_moved: cold.moved,
             kept_live,
             bytes_before,
             bytes_after: bytes_before,
@@ -4658,6 +4968,10 @@ pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String>
         Some(keep) => archive_low_value(path, keep, false)?,
         None => ArchiveReport::default(),
     };
+    // Step 7 (#90): old records move to the cold segment, after the
+    // `--keep` archiving step (an archived record is gone from the
+    // file, so it cannot move to cold as well).
+    let cold = move_old_to_cold(path, false)?;
     let bytes_after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let after = read_file(path)?;
     let kept_live = visible_records(&after.records, now_unix()).len();
@@ -4677,6 +4991,7 @@ pub fn gc_maintenance(path: &Path, opts: &GcOptions) -> Result<GcReport, String>
         tombstone_backup: compacted.backup,
         archived: archived_report.archived,
         archive_path: archived_report.archive_path,
+        cold_moved: cold.moved,
         kept_live,
         bytes_before,
         bytes_after,
@@ -4707,7 +5022,7 @@ fn dedup_plan_counts(clusters: &[DedupClusterReport]) -> (usize, usize, usize, u
 /// Render a [`GcReport`] as the `larp gc` output (#77).
 pub fn gc_report_text(report: &GcReport) -> String {
     let mut out = format!(
-        "gc: merged {} clusters ({} distilled, {} pointers, {} superseded), summarised {} aged episodes, forgot {} below floor, summarised {} zero-credit, forgot {} zero-credit, compacted {} tombstones, archived {}, {} live records kept, {} -> {} bytes, saved ~{} tokens per recall",
+        "gc: merged {} clusters ({} distilled, {} pointers, {} superseded), summarised {} aged episodes, forgot {} below floor, summarised {} zero-credit, forgot {} zero-credit, compacted {} tombstones, archived {}, moved {} to cold, {} live records kept, {} -> {} bytes, saved ~{} tokens per recall",
         report.merged_clusters,
         report.distilled,
         report.pointers,
@@ -4718,6 +5033,7 @@ pub fn gc_report_text(report: &GcReport) -> String {
         report.zero_credit_forgotten,
         report.tombstones_removed,
         report.archived,
+        report.cold_moved,
         report.kept_live,
         report.bytes_before,
         report.bytes_after,
@@ -4757,11 +5073,15 @@ pub fn compact(path: &Path) -> Result<usize, String> {
     let data = read_file(path)?;
     let now = now_unix();
     let live = live_records(&data.records, now);
-    let live_ids: HashSet<u64> = live.iter().map(|r| r.id).collect();
+    let mut keep_ids: HashSet<u64> = live.iter().map(|r| r.id).collect();
+    // #37: a live delta reconstructs from its base, so the base
+    // survives compaction even though the delta supersedes it (the
+    // base is not live, but dropping it would orphan the delta).
+    keep_ids.extend(delta_base_ids(&data.records, now));
     let kept: Vec<Record> = data
         .records
         .iter()
-        .filter(|r| live_ids.contains(&r.id))
+        .filter(|r| keep_ids.contains(&r.id))
         .cloned()
         .collect();
     let n = kept.len();
@@ -5757,6 +6077,14 @@ pub struct VerifyReport {
     pub torn: bool,
     /// Bytes past the last valid frame (0 unless torn).
     pub bad_bytes: u64,
+    /// v4: blocks skipped for a bad CRC / undecodable frames (#87).
+    pub skipped_blocks: Vec<SkippedBlock>,
+    /// v4: the manifest failed its CRC and was rebuilt by scanning.
+    pub manifest_torn: bool,
+    /// v4: records in the cold segment.
+    pub cold_records: usize,
+    /// v4: segments in the file (manifest entries plus adopted ones).
+    pub segments: usize,
 }
 
 /// Check a file end to end: header, every frame's CRC, and that every
@@ -5773,12 +6101,24 @@ pub fn verify_file(path: &Path) -> Result<VerifyReport, String> {
                 live_records: 0,
                 torn: false,
                 bad_bytes: 0,
+                skipped_blocks: Vec::new(),
+                manifest_torn: false,
+                cold_records: 0,
+                segments: 0,
             });
         }
         Err(e) => return Err(e.to_string()),
     };
     let data = read_file(path)?;
-    let bad_bytes = if data.torn {
+    // v4: bad bytes are the skipped blocks plus any torn tail; v1–v3:
+    // the bytes past the last good frame.
+    let bad_bytes = if data.version == 4 {
+        data.skipped_blocks
+            .iter()
+            .map(|b| b.len as u64)
+            .sum::<u64>()
+            + size.saturating_sub(data.good_len as u64)
+    } else if data.torn {
         size.saturating_sub(data.good_len as u64)
     } else {
         0
@@ -5790,6 +6130,10 @@ pub fn verify_file(path: &Path) -> Result<VerifyReport, String> {
         live_records: live_records(&data.records, now_unix()).len(),
         torn: data.torn,
         bad_bytes,
+        skipped_blocks: data.skipped_blocks,
+        manifest_torn: data.manifest_torn,
+        cold_records: data.cold_records,
+        segments: data.segments,
     })
 }
 
@@ -5857,16 +6201,59 @@ fn save_sibling_backup(path: &Path, tag: &str, bytes: &[u8]) -> Result<PathBuf, 
 /// The records in the tail were already unreadable; repair makes the
 /// file end exactly where the valid data ends, so the file's state is
 /// explicit instead of depending on the next append to clean it up.
+///
+/// v4: there is no single tail to truncate — a bad block sits mid-file
+/// and a torn manifest is rebuilt by scanning — so repair rewrites
+/// the file from the good records (hot + cold) instead. The read
+/// above already saved every skipped block's bytes to
+/// `<file>.torn-<ts>-blk<offset>` (save-first); a torn tail past the
+/// last good segment is saved here before the rewrite.
 pub fn repair_file(path: &Path) -> Result<RepairReport, String> {
     let _guard = acquire_lock(path)?;
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let data = read_file(path)?;
+    // Cold-inclusive: a v4 rewrite must carry the cold records across
+    // (a plain `read_file` leaves `data.cold` empty, which would drop
+    // them). The option is inert on v1–v3 files.
+    let data = read_file_with(
+        path,
+        ReadOptions {
+            include_cold: true,
+            summaries_only: false,
+        },
+    )?;
     if !data.torn {
         return Ok(RepairReport {
             bytes_removed: 0,
-            records_kept: data.records.len(),
+            records_kept: data.records.len() + data.cold.len(),
             was_torn: false,
             saved_to: None,
+        });
+    }
+    if data.version == 4 {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let mut saved_to = data.torn_saved.first().cloned();
+        let mut removed = data
+            .skipped_blocks
+            .iter()
+            .map(|b| b.len as u64)
+            .sum::<u64>();
+        if data.good_len < bytes.len() {
+            let tail = &bytes[data.good_len..];
+            if !tail.is_empty() {
+                let saved = save_removed_tail(path, tail)?;
+                if saved_to.is_none() {
+                    saved_to = Some(saved);
+                }
+                removed += tail.len() as u64;
+            }
+        }
+        let kept = data.records.len() + data.cold.len();
+        write_file_split(path, &data.records, &data.cold)?;
+        return Ok(RepairReport {
+            bytes_removed: removed,
+            records_kept: kept,
+            was_torn: true,
+            saved_to,
         });
     }
     // Back up what is about to be cut off; abort the repair if that fails.
@@ -5886,7 +6273,7 @@ pub fn repair_file(path: &Path) -> Result<RepairReport, String> {
     })
 }
 
-/// Create an empty v3 file (header only) if none exists yet. Returns
+/// Create an empty v4 file (header + manifest slot) if none exists yet. Returns
 /// true when the file was created, false when a valid file was already
 /// there (left untouched). Errors when an existing non-empty file is
 /// not a readable .larp file, so `init` fails loudly instead of
@@ -5902,7 +6289,7 @@ pub fn create_file(path: &Path) -> Result<bool, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    write_bytes_atomic(path, &header_bytes())?;
+    write_bytes_atomic(path, &crate::v4::empty_file_bytes())?;
     Ok(true)
 }
 
@@ -6092,6 +6479,10 @@ pub fn import_jsonl(path: &Path, input: &str) -> Result<Vec<u64>, String> {
             text: jr.text,
             tags: jr.tags,
             meta: jr.meta.into_iter().collect(),
+            stored_tokens: None,
+            summary: None,
+            cold_text: false,
+            is_delta: false,
         });
     }
     let _guard = acquire_lock(path)?;

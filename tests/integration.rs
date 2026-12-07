@@ -1,4 +1,4 @@
-use larp_memory::sidecar::{read_sidecar, sidecar_path};
+use larp_memory::sidecar::{load_vectors, sidecar_path};
 use larp_memory::{
     append_record, compact, crc32, create_file, escape_display, export_jsonl, import_jsonl,
     live_records, now_unix, parse_markdown, read_file, recall, recall_tagged, repair_file, search,
@@ -49,7 +49,7 @@ fn append_list_roundtrip() {
     append_record(&f, rec("the user lives in ottawa", 0.7)).unwrap();
     let data = read_file(&f).unwrap();
     assert!(!data.torn);
-    assert_eq!(data.version, 3);
+    assert_eq!(data.version, 4);
     assert_eq!(data.records.len(), 2);
     assert_eq!(data.records[0].id, 1);
     assert_eq!(data.records[1].id, 2);
@@ -141,13 +141,22 @@ fn search_ranks_matching_first() {
 fn compact_drops_superseded() {
     let f = tmpfile("compact");
     append_record(&f, rec("old fact", 0.9)).unwrap();
-    let mut fix = Record::new(RecordType::Correction, 1.0, 0, "new fact".to_string());
+    // A totally different correction stores full text (no delta), so
+    // its base is dropped by compaction. (A similar correction
+    // delta-encodes instead, and the base then survives as the
+    // delta's base — see tests/format_v4.rs.)
+    let mut fix = Record::new(
+        RecordType::Correction,
+        1.0,
+        0,
+        "completely different replacement".to_string(),
+    );
     fix.supersedes = 1;
     append_record(&f, fix).unwrap();
     let kept = compact(&f).unwrap();
     assert_eq!(kept, 1);
     let data = read_file(&f).unwrap();
-    assert_eq!(data.records[0].text, "new fact");
+    assert_eq!(data.records[0].text, "completely different replacement");
     let _ = std::fs::remove_file(&f);
 }
 
@@ -164,13 +173,14 @@ fn v1_file_reads() {
 }
 
 #[test]
-fn append_migrates_v1_to_v3() {
+fn append_migrates_v1_to_v4() {
+    // v4: appending to a v1 file migrates the whole file to v4.
     let f = tmpfile("v1migrate");
     write_v1_file(&f, &["legacy memory one"]);
     let id = append_record(&f, rec("brand new memory", 0.8)).unwrap();
     assert_eq!(id, 2);
     let data = read_file(&f).unwrap();
-    assert_eq!(data.version, 3);
+    assert_eq!(data.version, 4);
     assert_eq!(data.records.len(), 2);
     assert_eq!(data.records[0].text, "legacy memory one");
     assert_eq!(data.records[1].text, "brand new memory");
@@ -718,7 +728,7 @@ fn create_file_makes_empty_valid_file() {
     assert!(create_file(&f).unwrap());
     assert!(!create_file(&f).unwrap());
     let data = read_file(&f).unwrap();
-    assert_eq!(data.version, 3);
+    assert_eq!(data.version, 4);
     assert!(data.records.is_empty());
     let id = append_record(&f, rec("after init", 0.5)).unwrap();
     assert_eq!(id, 1);
@@ -851,7 +861,7 @@ fn cli_init_verify_repair_import_md() {
 }
 
 #[test]
-fn cli_index_builds_sidecar() {
+fn cli_index_builds_in_file_vectors() {
     let dir = std::env::temp_dir().join(format!("larp-cli-index-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -896,13 +906,19 @@ fn cli_index_builds_sidecar() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("2 records"), "{text}");
     assert!(text.contains("Xenova/all-MiniLM-L6-v2"), "{text}");
-    let vec_path = dir.join("memory.larp.vec");
-    assert!(vec_path.exists(), "sidecar must exist after index");
+    // #84: v4 keeps the vectors in the file itself — no `.vec`
+    // sidecar is created, and the index line says so.
+    assert!(text.contains("embeddings: in-file"), "{text}");
     assert!(
-        vec_path.metadata().unwrap().len() > 0,
-        "sidecar must be non-empty"
+        !dir.join("memory.larp.vec").exists(),
+        "no .vec sidecar for a v4 file"
     );
-    // Indexing must not touch the .larp file: verify still passes.
+    assert!(
+        larp_memory::v4::embedding_bytes(&f) > 0,
+        "in-file embedding segment must be non-empty"
+    );
+    // Indexing rewrites the .larp file (in-file vectors): verify
+    // still passes.
     let out = run(&["--file", f.to_str().unwrap(), "verify"]);
     assert!(
         out.status.success(),
@@ -1239,6 +1255,10 @@ fn memory_files_are_private_and_rewrites_keep_permissions() {
 /// be saved, never destroyed outright.
 #[test]
 fn repair_saves_the_removed_tail() {
+    // v4: one bit flip inside a live block's payload breaks that
+    // block's CRC, so the block (and its record) is skipped on read
+    // and its bytes are saved to a `<file>.torn-<ts>-blk<offset>`
+    // file; repair rewrites the file from the good records.
     let f = tmpfile("repair-backup");
     for i in 0..10 {
         append_record(
@@ -1248,20 +1268,65 @@ fn repair_saves_the_removed_tail() {
         .unwrap();
     }
     let mut bytes = std::fs::read(&f).unwrap();
-    let mid = bytes.len() / 3;
-    bytes[mid] ^= 0x01; // one bit flip mid-file
+    // Find a block ("BLCK") past the manifest slot and flip a byte
+    // inside its stored payload (header + 10 bytes in).
+    let slot = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize;
+    let start = 8 + slot;
+    let mut pos = None;
+    for i in start..bytes.len().saturating_sub(30) {
+        if &bytes[i..i + 4] == b"BLCK" {
+            pos = Some(i);
+            break;
+        }
+    }
+    let blk = pos.expect("a block past the manifest slot");
+    // Header is at least 4 + 12 + 1 + 1 + 1 + 1 bytes; the stored
+    // payload starts after it — flip 10 bytes past the payload start
+    // by parsing the stored length out of the header.
+    let stored_len = u32::from_le_bytes(bytes[blk + 4..blk + 8].try_into().unwrap()) as usize;
+    // Walk the header to its end: magic(4) + stored(4) + raw(4) +
+    // crc(4) + min/max varints + flags(1) + tag count varint.
+    let mut p = blk + 16;
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // min_id
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // max_id
+    p += 1; // flags
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // new_tag_count (0 tags here)
+    let payload_at = p;
+    assert!(payload_at + 10 < blk + 16 + stored_len + 64);
+    bytes[payload_at + 10] ^= 0x01;
+    let damaged_block = bytes[blk..payload_at + stored_len].to_vec();
     std::fs::write(&f, &bytes).unwrap();
+    let data = read_file(&f).unwrap();
+    assert!(data.torn, "a bad-CRC block must make the read torn");
+    assert_eq!(
+        data.records.len(),
+        9,
+        "the damaged block's record is skipped"
+    );
+    assert_eq!(data.skipped_blocks.len(), 1);
     let report = repair_file(&f).unwrap();
     assert!(report.was_torn);
+    assert_eq!(report.records_kept, 9);
+    assert!(report.bytes_removed > 0);
     let saved = report.saved_to.expect("backup path");
     let backup = std::fs::read(&saved).unwrap();
-    let kept = std::fs::metadata(&f).unwrap().len() as usize;
-    assert_eq!(backup.len() as u64, report.bytes_removed);
     assert_eq!(
-        &bytes[kept..],
         &backup[..],
-        "backup holds exactly the removed bytes"
+        &damaged_block[..],
+        "backup holds exactly the removed block's bytes"
     );
+    let data = read_file(&f).unwrap();
+    assert!(!data.torn, "the repaired file reads clean");
+    assert_eq!(data.records.len(), 9);
     let _ = std::fs::remove_file(&saved);
     let _ = std::fs::remove_file(&f);
 }
@@ -1644,11 +1709,11 @@ fn cli_index_reports_new_vs_reused() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("indexed 1 new records"), "{text}");
     assert!(text.contains("reused 2 records"), "{text}");
-    let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+    let sidecar = load_vectors(&f).unwrap().unwrap();
     assert_eq!(
         sidecar.vectors.len(),
         3,
-        "sidecar must still hold all vectors"
+        "index must still hold all vectors"
     );
     let out = run(&["--file", fs, "recall", "--semantic", "strong coffee"]);
     assert!(

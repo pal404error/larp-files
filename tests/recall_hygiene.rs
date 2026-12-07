@@ -620,8 +620,11 @@ fn dry_run_recall_matches_real_and_writes_no_ledger() {
 
 #[test]
 fn append_after_midfile_damage_saves_the_cut_bytes() {
-    // LARP-10: one damaged frame in the middle used to make the next append
-    // truncate every later valid record with no copy.
+    // LARP-10, v4: one damaged block in the middle used to make the
+    // next append truncate every later valid record with no copy. In
+    // v4 the append rewrites the file without the bad block (its
+    // bytes saved to a `<file>.torn-<ts>-blk<offset>` file first) and
+    // the later records survive.
     let f = tmpfile("midfile");
     for i in 0..6 {
         append_record(
@@ -631,10 +634,38 @@ fn append_after_midfile_damage_saves_the_cut_bytes() {
         .unwrap();
     }
     let mut bytes = std::fs::read(&f).unwrap();
-    let mid = bytes.len() / 3;
-    bytes[mid] ^= 0xFF;
+    // Flip a byte inside the FIRST block's stored payload (past the
+    // manifest slot), breaking its CRC.
+    let slot = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize;
+    let start = 8 + slot;
+    let mut blk = None;
+    for i in start..bytes.len().saturating_sub(30) {
+        if &bytes[i..i + 4] == b"BLCK" {
+            blk = Some(i);
+            break;
+        }
+    }
+    let blk = blk.expect("a block past the manifest slot");
+    let stored_len = u32::from_le_bytes(bytes[blk + 4..blk + 8].try_into().unwrap()) as usize;
+    let mut p = blk + 16;
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // min_id
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // max_id
+    p += 1; // flags
+    while bytes[p] & 0x80 != 0 {
+        p += 1;
+    }
+    p += 1; // new_tag_count (0 tags here)
+    let payload_at = p;
+    let block_len = payload_at - blk + stored_len;
+    bytes[payload_at + 10] ^= 0xFF;
+    let damaged_block = bytes[blk..blk + block_len].to_vec();
     std::fs::write(&f, &bytes).unwrap();
-    let good_len = read_file(&f).unwrap().good_len;
     let dir = f.parent().unwrap();
     let prefix = format!("{}.torn-", f.file_name().unwrap().to_string_lossy());
     let backups = || -> Vec<PathBuf> {
@@ -657,11 +688,17 @@ fn append_after_midfile_damage_saves_the_cut_bytes() {
     assert_eq!(saved.len(), 1, "expected one .torn backup");
     assert_eq!(
         std::fs::read(&saved[0]).unwrap(),
-        bytes[good_len..].to_vec()
+        damaged_block,
+        "backup holds exactly the removed block's bytes"
     );
     let data = read_file(&f).unwrap();
     assert!(!data.torn);
+    assert_eq!(data.records.len(), 6, "later records survive the repair");
     assert_eq!(data.records.last().unwrap().text, "after the damage");
+    assert!(
+        data.records.iter().any(|r| r.text == "memory number 5"),
+        "the last pre-damage record survives"
+    );
     let _ = std::fs::remove_file(&saved[0]);
     let _ = std::fs::remove_file(&f);
 }
