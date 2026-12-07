@@ -362,9 +362,10 @@ fn cli_tally_uses_exact_count_when_model_present() {
 #[test]
 fn score_floor_drops_the_tail_even_with_budget_left() {
     // #5: saliences 0.9 / 0.5 / 0.1, budget 10000. The scores are
-    // BM25 x salience: one shared term in 3 two-word docs scores
-    // 0.1335, so the records score 0.120 / 0.067 / 0.013 — a floor of
-    // 0.09 keeps only the first. Without the flag all three are picked.
+    // BM25 x salience x the fact's 1.25x per-type multiplier (#18): one
+    // shared term in 3 two-word docs scores 0.1335, so the records
+    // score 0.150 / 0.083 / 0.017 — a floor of 0.09 keeps only the
+    // first. Without the flag all three are picked.
     let f = tmpfile("floor");
     append_record(&f, rec(RecordType::Fact, "rust alpha", 0.9)).unwrap();
     append_record(&f, rec(RecordType::Fact, "rust beta", 0.5)).unwrap();
@@ -396,7 +397,8 @@ fn score_floor_flag_on_cli() {
     let f = tmpfile("floor-cli");
     append_record(&f, rec(RecordType::Fact, "rust alpha", 0.9)).unwrap();
     append_record(&f, rec(RecordType::Fact, "rust beta", 0.5)).unwrap();
-    // Two records sharing one term: scores 0.164 / 0.091, so a floor
+    // Two records sharing one term: scores 0.205 / 0.114 (BM25 x
+    // salience x the fact's 1.25x per-type multiplier, #18), so a floor
     // of 0.12 keeps only the first.
     let (ok, out) = cli(&f, &["recall", "--score-floor", "0.12", "rust"]);
     assert!(ok, "{out}");

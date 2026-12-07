@@ -55,10 +55,11 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   score; default false), `score_floor` (stop filling before the first
   memory below this raw score, even with budget left; default none),
   `prune` (drop a picked tail memory whose query terms are all covered
-  by higher picked memories; default false). A cap is rank- and
+  by higher picked memories; default false), `exclude_types` (never return memories of these types, e.g. `["episode"]` for a fact lookup; default none), `exclude_tags` (never return memories carrying any of these tags; default none), `recency_boost` (rank recent memories higher: each non-episode memory's score is multiplied by `1.0 + 0.5 * exp(-age_days / 30)`; default false — episodes are skipped, their recency already lives in the episode decay), `mmr` (re-order picked memories by maximal marginal relevance, so near-duplicates stop sitting next to each other; default false) with `mmr_lambda` (0–1, default 0.65: 1.0 is pure relevance, 0.0 is pure diversity), `chunk` (return only the best at-most-256-token chunk of a long memory, marked `[chunk i/n]`, instead of the whole memory; default false — `get` still returns the whole memory), `pin_top` (boost the 5 most-returned memories from the token ledger by 1.25x and stop the fill early once they cover every query term; default false, no-op with an empty ledger), `two_pass` (with `semantic: true`, run cheap BM25 first and load the embedding model only when BM25 finds nothing; default false). A cap is rank- and
   type-scaled: the top memory gets the full cap, the second half, the
   third a third, and facts/preferences/corrections get half the room
-  episodes get. By default each line is a one-line summary with the record id
+  episodes get. Ranking is BM25 whole-word match x salience x episode-only recency
+  decay x per-type salience (corrections 1.5x, facts 1.25x, preferences 1.1x, episodes 1.0x — at equal match strength a correction outranks a fact outranks a preference outranks an episode), fused with vector similarity when semantic. Short queries pick fewer memories by default: 1–2 words at most 3, 3–6 words at most 5, longer queries are capped by the token budget alone. By default each line is a one-line summary with the record id
   — call `get` with the ids you actually need instead of paying for
   whole records up front. A record cut short shows `… [+N…]`; the
   record line carries its `#<id>`, so `get <id>` reads the rest. Every
@@ -71,10 +72,21 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   recall for exact keywords (cheaper, no model). The index is built by
   `larp index` (or auto-built on first semantic recall); rebuild it
   after a bulk import. Returns the best memories that fit the budget,
-  ranked by BM25 whole-word match x salience x episode-only recency
-  decay (fused with vector similarity when semantic), each line carrying
+  ranked as above, each line carrying
   score, salience, and timestamp so you can judge staleness. Falls back
   to BM25 with a note when the model or index is unavailable.
+
+  Route by intent — the `types` filter is what keeps the wrong kind of
+  memory out of the budget:
+
+  | question | route |
+  |---|---|
+  | "what does the user like" | `types=[preference]` |
+  | "what happened" | `types=[episode]` |
+  | "what is true / what was decided" | `types=[fact]` |
+  | "what changed / what was corrected" | `types=[correction]` |
+
+  Examples: "what does the user like" → `recall` with `query: "likes", types: ["preference"]`; "what happened at the meeting" → `types: ["episode"]`; "what did we decide about pricing" → `types: ["fact"]`; "what changed in the invoice" → `types: ["correction"]`. When the intent is unclear, leave `types` unset (all types) rather than guessing.
 - `forget` — supersede a memory by id. The old record stays in the file
   for audit; it just stops being live. Forgetting a correction revives
   the record it replaced. The marker it writes is hidden from recall.
@@ -87,7 +99,7 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   `next cursor: <id>` or `next cursor: end`.
 - `stats` — counts, size, live vs superseded, token estimate.
 - Every recall is logged to `<file>.ledger` (timestamp, query, budget,
-  tokens used, record count, types); dry runs and cached repeats are
+  tokens used, record count, types, and the ids of the records returned — the ids are what `--pin-top` / `pin_top` reads back); dry runs and cached repeats are
   not logged. See the spend with `larp tokens` on the CLI.
 
 ## CLI equivalents
@@ -102,6 +114,13 @@ larp recall --max-record-chars 120 --truncate head-tail rust   # keep opening + 
 larp recall --value-density rust   # rank by score per token (opt-in; loses hit@1 on the bench)
 larp recall --score-floor 0.1 rust   # stop before the first memory below 0.1
 larp recall --prune rust   # drop a tail memory fully covered by higher ones
+larp recall --type preference rust   # route by intent: only preferences
+larp recall --exclude-type episode rust   # never return episodes
+larp recall --recency-boost rust   # rank recent memories higher (opt-in)
+larp recall --mmr rust   # re-order picks so near-duplicates don't sit together (opt-in; --mmr-lambda 0.65)
+larp recall --chunk rust   # best ≤256-token chunk of a long memory, marked [chunk i/n] (opt-in)
+larp recall --pin-top rust   # boost the 5 most-returned memories from the ledger (opt-in)
+larp recall --semantic --two-pass rust   # BM25 first; semantic leg only on a miss (opt-in)
 larp list --limit 20        # newest first; `next cursor: <id>` pages on
 larp tokens                 # recall spend, last 7 days by day/type/query
 larp index                   # build the vector index for semantic recall

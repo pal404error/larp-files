@@ -10,9 +10,10 @@ use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, budget_preset, compact, create_file,
     default_ttl, display_tags, display_text_mode, dump_markdown, export_jsonl, find_duplicate,
     forget_marker, hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
-    read_file, read_ledger, recall_with, receipt_line, repair_file, search_filtered, stats_text,
-    tokens_report, type_counts, verify_file, visible_records, Filter, RecallLedgerEntry,
-    RecallOptions, Record, RecordType, TruncateMode,
+    picked_display_text, read_file, read_ledger, recall_with, receipt_line, repair_file,
+    search_filtered, stats_text, tokens_report, top_returned_ids, type_counts, verify_file,
+    visible_records, Filter, RecallLedgerEntry, RecallOptions, Record, RecordType, TruncateMode,
+    MMR_LAMBDA_DEFAULT,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ fn usage() -> &'static str {
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--semantic] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [query]\n\
+     \x20 recall [--semantic] [--two-pass] [--dry-run] [--max-tokens <n>|--budget <small|medium|large>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
      \x20 tokens [--days <n>|--week]\n\
      \x20 compact\n\
      \x20 stats\n\
@@ -102,6 +103,24 @@ fn record_line_capped_mode(
     )
 }
 
+/// Render a picked record (#15): when chunk recall picked a chunk, the
+/// line shows that chunk (with its `[chunk i/n]` marker) instead of
+/// the capped whole record, so what is printed matches what was
+/// budgeted.
+fn record_line_scored(s: &larp_memory::Scored, mode: TruncateMode) -> String {
+    let score_part = format!(" score={:.3}", s.score);
+    format!(
+        "#{} [{}]{} salience={:.2} ts={} {}{}",
+        s.record.id,
+        s.record.rtype.name(),
+        score_part,
+        s.record.salience,
+        s.record.timestamp,
+        picked_display_text(s, mode),
+        display_tags(&s.record.tags)
+    )
+}
+
 /// Every `--type` value, parsed. An unknown type is an error.
 fn parse_types(args: &[String]) -> Result<Vec<RecordType>, String> {
     flag_values(args, "--type")
@@ -109,6 +128,21 @@ fn parse_types(args: &[String]) -> Result<Vec<RecordType>, String> {
         .map(|t| {
             RecordType::parse(t).ok_or_else(|| {
                 format!("unknown --type '{t}' (expected fact, preference, episode or correction)")
+            })
+        })
+        .collect()
+}
+
+/// Every `--exclude-type` value, parsed (#13). An unknown type is an
+/// error.
+fn parse_exclude_types(args: &[String]) -> Result<Vec<RecordType>, String> {
+    flag_values(args, "--exclude-type")
+        .iter()
+        .map(|t| {
+            RecordType::parse(t).ok_or_else(|| {
+                format!(
+                    "unknown --exclude-type '{t}' (expected fact, preference, episode or correction)"
+                )
             })
         })
         .collect()
@@ -395,6 +429,8 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             let filter = Filter {
                 tag: flag_value(rest, "--tag"),
                 types: parse_types(rest)?,
+                exclude_types: Vec::new(),
+                exclude_tags: Vec::new(),
             };
             let semantic = has_flag(rest, "--semantic");
             let query = query_words(rest, &["--tag", "--type"], &["--semantic"]);
@@ -469,18 +505,48 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
+            let mmr_lambda = match flag_value(rest, "--mmr-lambda") {
+                Some(v) => {
+                    let f: f64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid value for --mmr-lambda: '{v}'"))?;
+                    if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                        return Err("--mmr-lambda must be between 0 and 1".to_string());
+                    }
+                    f
+                }
+                None => MMR_LAMBDA_DEFAULT,
+            };
+            let semantic = has_flag(rest, "--semantic");
+            let two_pass = has_flag(rest, "--two-pass");
+            if two_pass && !semantic {
+                return Err("--two-pass needs --semantic".to_string());
+            }
+            // #19: pinning reads the ledger's 5 most-returned ids; an
+            // empty ledger pins nothing.
+            let pin_ids = if has_flag(rest, "--pin-top") {
+                top_returned_ids(&read_ledger(file), 5)
+            } else {
+                Vec::new()
+            };
             let opts = RecallOptions {
                 filter: Filter {
                     tag: flag_value(rest, "--tag"),
                     types: parse_types(rest)?,
+                    exclude_types: parse_exclude_types(rest)?,
+                    exclude_tags: flag_values(rest, "--exclude-tag"),
                 },
                 max_record_chars,
                 value_density: has_flag(rest, "--value-density"),
                 score_floor,
                 truncate,
                 prune: has_flag(rest, "--prune"),
+                recency_boost: has_flag(rest, "--recency-boost"),
+                mmr: has_flag(rest, "--mmr"),
+                mmr_lambda,
+                chunk: has_flag(rest, "--chunk"),
+                pin_ids,
             };
-            let semantic = has_flag(rest, "--semantic");
             let dry_run = has_flag(rest, "--dry-run");
             let query = query_words(
                 rest,
@@ -488,12 +554,25 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--max-tokens",
                     "--tag",
                     "--type",
+                    "--exclude-type",
+                    "--exclude-tag",
                     "--max-record-chars",
                     "--score-floor",
                     "--truncate",
                     "--budget",
+                    "--mmr-lambda",
                 ],
-                &["--semantic", "--dry-run", "--value-density", "--prune"],
+                &[
+                    "--semantic",
+                    "--two-pass",
+                    "--dry-run",
+                    "--value-density",
+                    "--prune",
+                    "--recency-boost",
+                    "--mmr",
+                    "--chunk",
+                    "--pin-top",
+                ],
             );
             let max_tokens = preset
                 .or(explicit_max_tokens)
@@ -503,23 +582,41 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 eprintln!("warning: ignored a torn/corrupt tail");
             }
             let records = data.records;
-            let sem = semantic
-                .then(|| load_semantic(file, records.len(), &query))
-                .flatten();
-            let (picked, used) = recall_with(
-                &records,
-                &query,
-                max_tokens,
-                &opts,
-                sem.as_ref().map(|(qv, _)| qv.as_slice()),
-                sem.as_ref().map(|(_, sc)| sc),
-                now_unix(),
-            );
+            let (picked, used) = if semantic && two_pass {
+                // #16: BM25 first; the semantic leg (model load +
+                // indexing) runs only when BM25 finds nothing.
+                let (picked, used) =
+                    recall_with(&records, &query, max_tokens, &opts, None, None, now_unix());
+                if !picked.is_empty() {
+                    (picked, used)
+                } else {
+                    let sem = load_semantic(file, records.len(), &query);
+                    recall_with(
+                        &records,
+                        &query,
+                        max_tokens,
+                        &opts,
+                        sem.as_ref().map(|(qv, _)| qv.as_slice()),
+                        sem.as_ref().map(|(_, sc)| sc),
+                        now_unix(),
+                    )
+                }
+            } else {
+                let sem = semantic
+                    .then(|| load_semantic(file, records.len(), &query))
+                    .flatten();
+                recall_with(
+                    &records,
+                    &query,
+                    max_tokens,
+                    &opts,
+                    sem.as_ref().map(|(qv, _)| qv.as_slice()),
+                    sem.as_ref().map(|(_, sc)| sc),
+                    now_unix(),
+                )
+            };
             for s in &picked {
-                println!(
-                    "{}",
-                    record_line_capped_mode(s.record, Some(s.score), s.cap_chars, opts.truncate)
-                );
+                println!("{}", record_line_scored(s, opts.truncate));
             }
             // #94: every recall ends with a receipt — tokens spent, the
             // budget, and how many records came back.
@@ -537,6 +634,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     tokens_used: used,
                     records: picked.len(),
                     types: type_counts(&picked),
+                    record_ids: picked.iter().map(|s| s.record.id).collect(),
                 };
                 if let Err(e) = append_ledger_entry(file, &entry) {
                     // The ledger never blocks a recall.

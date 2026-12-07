@@ -150,6 +150,7 @@ fn recall_filters_by_type_and_tag() {
         filter: Filter {
             tag: None,
             types: vec![RecordType::Preference],
+            ..Default::default()
         },
         max_record_chars: None,
         ..Default::default()
@@ -161,6 +162,7 @@ fn recall_filters_by_type_and_tag() {
         filter: Filter {
             tag: Some("proj".into()),
             types: vec![RecordType::Correction, RecordType::Episode],
+            ..Default::default()
         },
         max_record_chars: None,
         ..Default::default()
@@ -280,9 +282,10 @@ fn mcp_forget_get_types_and_cap() {
         "{}",
         out[5]
     );
-    // #1/#2: the fact ranks second, so its cap is 50 × 0.5 / 2 = 12
-    // chars and 488 of its 500 are omitted.
-    assert!(out[6].contains("… [+488…]"), "{}", out[6]);
+    // #1/#2/#18: the fact ranks first (equal salience, but the fact's
+    // 1.25x per-type multiplier beats the preference's 1.1x), so its cap
+    // is 50 × 0.5 / 1 = 25 chars and 475 of its 500 are omitted.
+    assert!(out[6].contains("… [+475…]"), "{}", out[6]);
     assert!(out[7].contains(&long), "{}", out[7]);
     assert!(
         out[7].contains("to be forgotten (superseded or expired)"),

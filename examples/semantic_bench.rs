@@ -229,5 +229,72 @@ fn main() {
     }
     println!("| hybrid recall (fill order) | {plain_hit1}/{n} | {plain_hit5}/{n} |");
     println!("| hybrid + value-density     | {vd_hit1}/{n} | {vd_hit5}/{n} |");
+    // #12 (recency boost) and #18 (per-type salience): the main bench
+    // corpus cannot measure either — all 16 records are facts written
+    // at the same time, so the boost is a no-op and the multipliers
+    // cancel. These two scenarios use crafted records instead.
+    println!();
+    println!("| scenario | no flag | with flag / order |");
+    println!("|----------|---------|-------------------|");
+    // #12: an old record at salience 0.9 vs a fresh record at 0.7,
+    // same BM25. Without the flag the old record wins; with the flag
+    // the fresh record's 1.5x beats the old record's ~1.02x.
+    let mut old_rec = Record::new(RecordType::Fact, 0.9, 0, "rust alpha".to_string());
+    old_rec.timestamp = now - 90 * 86_400;
+    let mut new_rec = Record::new(RecordType::Fact, 0.7, 0, "rust beta".to_string());
+    new_rec.timestamp = now;
+    let recency_records = vec![old_rec, new_rec];
+    let (plain, _) = recall_with(
+        &recency_records,
+        "rust",
+        10_000,
+        &RecallOptions::default(),
+        None,
+        None,
+        now,
+    );
+    let plain_top = plain.first().map(|s| s.record.text.as_str()).unwrap_or("");
+    let (boosted, _) = recall_with(
+        &recency_records,
+        "rust",
+        10_000,
+        &RecallOptions {
+            recency_boost: true,
+            ..Default::default()
+        },
+        None,
+        None,
+        now,
+    );
+    let boosted_top = boosted
+        .first()
+        .map(|s| s.record.text.as_str())
+        .unwrap_or("");
+    println!("| recency top (gold: fresh) | {plain_top} | {boosted_top} |");
+    // #18: equal text, equal salience, one record per type (a 3-word
+    // query, so the #20 cap of 5 does not cut the four records).
+    let mut type_records = Vec::new();
+    for t in [
+        RecordType::Episode,
+        RecordType::Preference,
+        RecordType::Fact,
+        RecordType::Correction,
+    ] {
+        type_records.push(Record::new(t, 0.9, 0, "rust alpha".to_string()));
+    }
+    let (picked, _) = recall_with(
+        &type_records,
+        "rust alpha beta",
+        10_000,
+        &RecallOptions::default(),
+        None,
+        None,
+        now,
+    );
+    let order: Vec<&str> = picked.iter().map(|s| s.record.rtype.name()).collect();
+    println!(
+        "| type order (gold: correction fact preference episode) | {} |",
+        order.join(" ")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

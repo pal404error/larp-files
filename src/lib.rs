@@ -1297,6 +1297,12 @@ pub struct Filter {
     pub tag: Option<String>,
     /// Only records of these types; empty means every type.
     pub types: Vec<RecordType>,
+    /// Never records of these types (#13); exclusion wins over
+    /// `types` — an excluded type is removed before ranking and never
+    /// reaches the budget.
+    pub exclude_types: Vec<RecordType>,
+    /// Never records carrying any of these tags (#13).
+    pub exclude_tags: Vec<String>,
 }
 
 impl Filter {
@@ -1304,10 +1310,22 @@ impl Filter {
         Filter {
             tag: tag.map(|t| t.to_string()),
             types: Vec::new(),
+            exclude_types: Vec::new(),
+            exclude_tags: Vec::new(),
         }
     }
 
     pub fn matches(&self, r: &Record) -> bool {
+        if self.exclude_types.contains(&r.rtype) {
+            return false;
+        }
+        if self
+            .exclude_tags
+            .iter()
+            .any(|t| r.tags.iter().any(|x| x == t))
+        {
+            return false;
+        }
         self.tag
             .as_deref()
             .map(|t| r.tags.iter().any(|x| x == t))
@@ -1342,6 +1360,117 @@ pub struct RecallOptions {
     /// reverted: with it on, a plain two-record recall for one shared
     /// term loses its second record, so the flag stays opt-in.
     pub prune: bool,
+    /// Multiply non-episode records' ranking scores by a recency factor
+    /// (#12, opt-in; see [`recency_factor`]). Episodes are skipped:
+    /// their recency already lives in the type decay, and applying both
+    /// would double-count it.
+    pub recency_boost: bool,
+    /// Re-order the picked records by maximal marginal relevance (#14,
+    /// opt-in): at each step the remaining record maximising
+    /// `lambda * score - (1 - lambda) * max Jaccard similarity to an
+    /// already-picked record` comes next, so near-duplicates stop
+    /// sitting next to each other. Scores are normalised by the top
+    /// picked score first, so the two terms are on the same 0–1 scale.
+    pub mmr: bool,
+    /// The MMR trade-off (#14): 1.0 is pure relevance, 0.0 is pure
+    /// diversity. Default 0.65.
+    pub mmr_lambda: f64,
+    /// Return only the best ≤256-token chunk of a long record (#15,
+    /// opt-in; see [`split_chunks`] and [`best_chunk`]). The budget
+    /// counts only the chunk's tokens. `get` still returns the whole
+    /// record.
+    pub chunk: bool,
+    /// Ids of pinned records (#19): the most-returned records from the
+    /// ledger (see [`top_returned_ids`]). Empty means no pinning.
+    /// Pinned records get a score boost ([`PIN_BOOST`]) and the fill
+    /// stops early once the pinned records picked so far cover every
+    /// query term (same "covered" definition as [`prune_covered`]).
+    pub pin_ids: Vec<u64>,
+}
+
+/// Score multiplier for pinned records (#19): modest, so a pinned
+/// record outranks near-ties but a clearly more relevant record still
+/// wins.
+pub const PIN_BOOST: f64 = 1.25;
+
+/// Max tokens in one chunk (#15), matching the embedder's chunk size
+/// (see `embed::MAX_TOKENS_PER_CHUNK`).
+pub const CHUNK_MAX_TOKENS: usize = 256;
+
+/// Default MMR lambda (#14).
+pub const MMR_LAMBDA_DEFAULT: f64 = 0.65;
+
+/// Max records picked, by query word count (#20): a 1–2 word query
+/// needs at most 3 records, 3–6 words at most 5, longer queries are
+/// capped by the token budget alone. An empty query has no terms to
+/// rank by, so it is uncapped — it is a "show me everything" recall,
+/// not a short query.
+pub fn query_record_cap(query: &str) -> Option<usize> {
+    match tokenize(query).len() {
+        0 => None,
+        1..=2 => Some(3),
+        3..=6 => Some(5),
+        _ => None,
+    }
+}
+
+/// Word-set Jaccard similarity of two texts: |A ∩ B| / |A ∪ B| over
+/// the lowercased word sets ([`tokenize`]). The same measure
+/// [`find_duplicate`] uses for its ≥0.9 near-duplicate rule, and MMR
+/// (#14) uses for redundancy. 1.0 for two empty texts, 0.0 when only
+/// one is empty.
+pub fn word_set_jaccard(a: &str, b: &str) -> f64 {
+    let words_a = tokenize(a);
+    let words_b = tokenize(b);
+    let set_a: HashSet<&str> = words_a.iter().map(|s| s.as_str()).collect();
+    let set_b: HashSet<&str> = words_b.iter().map(|s| s.as_str()).collect();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        return 1.0;
+    }
+    set_a.intersection(&set_b).count() as f64 / union as f64
+}
+
+/// Greedy MMR re-ordering (#14) of already-picked records: the first
+/// record stays first (it is the best match); each next record is the
+/// remaining one maximising lambda times its normalised score minus
+/// (1 - lambda) times its max Jaccard similarity to an already-picked
+/// record, where scores are normalised by the top picked score. The set
+/// is unchanged — only the order moves, so the budget tally is
+/// untouched. The sort is stable, so equal MMR values keep their fill
+/// order.
+pub fn mmr_reorder(mut picked: Vec<Scored<'_>>, lambda: f64) -> Vec<Scored<'_>> {
+    if picked.len() < 2 {
+        return picked;
+    }
+    let top = picked
+        .iter()
+        .map(|s| s.score)
+        .fold(0.0f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let mut ordered: Vec<Scored> = Vec::with_capacity(picked.len());
+    let mut rest = std::mem::take(&mut picked);
+    // The top record first, by definition: its normalised score is 1.0
+    // and its redundancy is 0.
+    ordered.push(rest.remove(0));
+    while !rest.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for (i, s) in rest.iter().enumerate() {
+            let relevance = lambda * (s.score / top);
+            let redundancy = ordered
+                .iter()
+                .map(|p| word_set_jaccard(&s.record.text, &p.record.text))
+                .fold(0.0f64, f64::max);
+            let val = relevance - (1.0 - lambda) * redundancy;
+            if val > best_val {
+                best_val = val;
+                best_idx = i;
+            }
+        }
+        ordered.push(rest.remove(best_idx));
+    }
+    ordered
 }
 
 // ---------- Ranking: whole-word BM25 + salience + type-based decay ----------
@@ -1400,6 +1529,35 @@ fn type_decay(rtype: RecordType, timestamp: i64, now: i64) -> f64 {
     }
 }
 
+/// Per-type salience multiplier (#18): at equal BM25 score the order is
+/// correction > fact > preference > episode. Corrections are the most
+/// decision-relevant (they say what changed), facts next, preferences
+/// next, and episodes — the bulkiest type and the one that used to
+/// outrank short corrections on length alone — last. The multipliers
+/// are small (1.5 / 1.25 / 1.1 / 1.0) so a strong episode match still
+/// beats a weak correction; they break ties and near-ties, not strong
+/// relevance gaps. The 9-query bench is all-fact, so it cannot move
+/// on this change (measured: hybrid hit@1 7/9 before and after).
+pub fn type_salience_multiplier(rtype: RecordType) -> f64 {
+    match rtype {
+        RecordType::Correction => 1.5,
+        RecordType::Fact => 1.25,
+        RecordType::Preference => 1.1,
+        RecordType::Episode => 1.0,
+    }
+}
+
+/// Recency boost factor (#12, opt-in): `1.0 + 0.5 * exp(-age_days /
+/// 30)` — a record written today gets 1.5×, at 30 days ~1.18×, at 90
+/// days ~1.02×, and older records ~1.0×. It applies to facts,
+/// preferences and corrections only: episodes already carry recency
+/// in [`type_decay`], and applying both would double-count recency
+/// for episodes.
+pub fn recency_factor(timestamp: i64, now: i64) -> f64 {
+    let age_days = (now.saturating_sub(timestamp).max(0) as f64) / 86_400.0;
+    1.0 + 0.5 * (-age_days / 30.0).exp()
+}
+
 /// Salience as a finite multiplier. Records from damaged old files may
 /// carry NaN; they score 0 instead of crashing the sort.
 fn salience_for_score(r: &Record) -> f64 {
@@ -1408,6 +1566,24 @@ fn salience_for_score(r: &Record) -> f64 {
     } else {
         0.0
     }
+}
+
+/// The per-record ranking multiplier, shared by the BM25, hybrid and
+/// vector legs so the three rankings stay consistent: salience ×
+/// type-decay (episodes only) × per-type salience (#18).
+fn rank_multiplier(r: &Record, now: i64) -> f64 {
+    salience_for_score(r)
+        * type_decay(r.rtype, r.timestamp, now)
+        * type_salience_multiplier(r.rtype)
+}
+
+/// A record's best chunk (#15): the 1-based index of the chunk within
+/// the record, the total chunk count, and the chunk text.
+#[derive(Debug, Clone)]
+pub struct BestChunk {
+    pub index: usize,
+    pub total: usize,
+    pub text: String,
 }
 
 pub struct Scored<'a> {
@@ -1420,6 +1596,10 @@ pub struct Scored<'a> {
     /// Tokens budgeted for the text as shown (see [`display_text`]
     /// at `cap_chars`); 0 when not filled.
     pub cost_tokens: usize,
+    /// The best chunk (#15) when chunk recall picked one: only this
+    /// chunk is shown and budgeted, not the whole record. `None` when
+    /// chunk recall is off or the record fits in one chunk.
+    pub chunk: Option<BestChunk>,
 }
 
 fn search_impl<'a>(
@@ -1445,9 +1625,10 @@ fn search_impl<'a>(
             .into_iter()
             .map(|r| Scored {
                 record: r,
-                score: salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                score: rank_multiplier(r, now),
                 cap_chars: None,
                 cost_tokens: 0,
+                chunk: None,
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -1508,13 +1689,14 @@ fn search_impl<'a>(
             let denom = count + k1 * (1.0 - b + b * doc_len / avg_len.max(1.0));
             bm += idf * (count * (k1 + 1.0)) / denom;
         }
-        let score = bm * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now);
+        let score = bm * rank_multiplier(r, now);
         if score > 0.0 {
             out.push(Scored {
                 record: r,
                 score,
                 cap_chars: None,
                 cost_tokens: 0,
+                chunk: None,
             });
         }
     }
@@ -1550,39 +1732,231 @@ pub fn search_tagged<'a>(
     search_impl(records, query, &Filter::tag(Some(tag)), now)
 }
 
+/// Split text into sentences (#15): a sentence ends after `.` `!`
+/// `?` followed by whitespace (or end of text), or at a newline. The
+/// boundaries are heuristic — "e.g." splits, "3.14" does not (the digit
+/// after the dot is not whitespace) — which is fine for chunking: a
+/// wrong split only moves a chunk edge.
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            if !cur.trim().is_empty() {
+                out.push(cur.trim().to_string());
+            }
+            cur = String::new();
+        } else {
+            cur.push(c);
+            if matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|n| n.is_whitespace()) {
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Tokens of a text for chunking (#15): the exact count when the
+/// bundled tokenizer is available, else the chars/4 estimate — the
+/// same measure the budget uses.
+fn chunk_tokens(text: &str) -> usize {
+    token_counter().count_plain(text)
+}
+
+/// Split one sentence that is itself over the chunk token limit into
+/// word runs that fit, never splitting mid-word. A single word longer
+/// than the limit stays whole (and the chunk it lands in exceeds the
+/// limit): splitting mid-word would corrupt the text.
+fn split_long_sentence(sentence: &str) -> Vec<String> {
+    if chunk_tokens(sentence) <= CHUNK_MAX_TOKENS {
+        return vec![sentence.to_string()];
+    }
+    let mut pieces = Vec::new();
+    let mut cur = String::new();
+    for word in sentence.split_whitespace() {
+        if cur.is_empty() {
+            cur = word.to_string();
+        } else if chunk_tokens(&format!("{cur} {word}")) <= CHUNK_MAX_TOKENS {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            pieces.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    if pieces.is_empty() {
+        pieces.push(sentence.to_string());
+    }
+    pieces
+}
+
+/// Split text into ≤256-token chunks (#15), on sentence/line boundaries
+/// where possible, never mid-word. Sentences are packed greedily while
+/// the chunk stays within the token limit (exact count when the bundled
+/// tokenizer is available, else chars/4); a sentence over the limit is
+/// split on word boundaries. This is a text splitter, not the sidecar's
+/// chunking: the sidecar stores vectors only, no spans, so recall
+/// cannot reuse its spans. One chunk per line of the splitter's output
+/// is what [`best_chunk`] scores.
+pub fn split_chunks(text: &str) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for sentence in split_sentences(text) {
+        for piece in split_long_sentence(&sentence) {
+            if cur.is_empty() {
+                cur = piece;
+            } else if chunk_tokens(&format!("{cur} {piece}")) <= CHUNK_MAX_TOKENS {
+                cur.push(' ');
+                cur.push_str(&piece);
+            } else {
+                chunks.push(std::mem::take(&mut cur));
+                cur = piece;
+            }
+        }
+    }
+    if !cur.is_empty() || chunks.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// The best chunk of a record for a query (#15): the chunk with the
+/// best BM25 score against the query — the same scorer recall uses,
+/// run over the record's chunks as a mini-corpus (all chunks share the
+/// record's salience, so the ranking is purely by term match). When no
+/// chunk shares a query term (possible from the vector leg, which can
+/// match paraphrases with no shared words), the first chunk is
+/// returned.
+pub fn best_chunk(text: &str, query: &str, now: i64) -> BestChunk {
+    let chunks = split_chunks(text);
+    let total = chunks.len();
+    let temps: Vec<Record> = chunks
+        .iter()
+        .map(|c| {
+            let mut r = Record::new(RecordType::Fact, 1.0, 0, c.clone());
+            r.timestamp = now;
+            r
+        })
+        .collect();
+    if let Some(top) = search_impl(&temps, query, &Filter::default(), now)
+        .into_iter()
+        .next()
+    {
+        if let Some(idx) = chunks.iter().position(|c| c == &top.record.text) {
+            return BestChunk {
+                index: idx + 1,
+                total,
+                text: chunks[idx].clone(),
+            };
+        }
+    }
+    BestChunk {
+        index: 1,
+        total,
+        text: chunks.into_iter().next().unwrap_or_default(),
+    }
+}
+
+/// Text of a picked record as shown (#15): the best chunk with its
+/// `[chunk i/n]` marker when chunk recall picked one, else the capped
+/// display text at the record's own cap.
+pub fn picked_display_text(s: &Scored, truncate: TruncateMode) -> String {
+    match &s.chunk {
+        Some(c) => format!(
+            "{} [chunk {}/{}]",
+            escape_display(&c.text),
+            c.index,
+            c.total
+        ),
+        None => display_text_mode(s.record, s.cap_chars, truncate),
+    }
+}
+
 /// Greedy budget fill: take ranked records best first while they fit.
 /// Records larger than the remaining budget are skipped. The cap each
 /// record gets is rank- and type-scaled (#1, #2), and the cost is the
 /// tokens of the text as shown — counted exactly when the bundled
 /// tokenizer is available, else the chars/4 estimate (#4). With a
 /// score floor (#5) the fill stops before the first record below it
-/// (records are ranked, so everything after is below it too).
+/// (records are ranked, so everything after is below it too). Short
+/// queries pick fewer records (#20), and with chunk recall (#15) a
+/// record over 256 tokens contributes only its best chunk.
 fn fill_budget<'a>(
     ranked: Vec<Scored<'a>>,
     max_tokens: usize,
     opts: &RecallOptions,
+    query: &str,
+    now: i64,
 ) -> (Vec<Scored<'a>>, usize) {
     let counter = token_counter();
     let mut picked = Vec::new();
     let mut used = 0usize;
+    // #20: short queries pick fewer records (None = budget only).
+    let max_records = query_record_cap(query);
+    // #19: the query terms, for the pinned early stop.
+    let mut terms: Vec<String> = Vec::new();
+    for w in tokenize(query) {
+        if !terms.contains(&w) {
+            terms.push(w);
+        }
+    }
+    let mut pinned_covered: HashSet<&str> = HashSet::new();
     for (rank, mut s) in ranked.into_iter().enumerate() {
+        if let Some(cap) = max_records {
+            if picked.len() >= cap {
+                break;
+            }
+        }
         if let Some(floor) = opts.score_floor {
             if s.score < floor {
                 break;
             }
         }
         let cap = effective_cap(opts.max_record_chars, rank, s.record.rtype);
-        let shown = display_text_mode(s.record, cap, opts.truncate);
+        s.cap_chars = cap;
+        // #15: a record over 256 tokens shows only its best chunk.
+        if opts.chunk && chunk_tokens(&s.record.text) > CHUNK_MAX_TOKENS {
+            let best = best_chunk(&s.record.text, query, now);
+            s.chunk = Some(best);
+        }
+        let shown = picked_display_text(&s, opts.truncate);
         let t = if counter.is_exact() {
             counter.count(&shown)
+        } else if s.chunk.is_some() {
+            estimate_tokens(&shown)
         } else {
             s.record.est_tokens_capped(cap)
         };
         if used + t <= max_tokens {
             used += t;
-            s.cap_chars = cap;
             s.cost_tokens = t;
+            let is_pinned = opts.pin_ids.contains(&s.record.id);
             picked.push(s);
+            // #19: stop early once the pinned records picked so far
+            // cover every query term. An empty query has no terms, so
+            // it never stops early.
+            if is_pinned && !terms.is_empty() {
+                let last = picked.last().unwrap();
+                for w in tokenize(&last.record.text) {
+                    if let Some(t) = terms.iter().find(|t| **t == w) {
+                        pinned_covered.insert(t.as_str());
+                    }
+                }
+                if pinned_covered.len() == terms.len() {
+                    break;
+                }
+            }
         }
     }
     (picked, used)
@@ -1648,6 +2022,8 @@ fn recall_impl<'a>(
             filter: Filter::tag(tag),
             ..Default::default()
         },
+        query,
+        now,
     )
 }
 
@@ -1671,6 +2047,21 @@ pub fn recall_with<'a>(
         }
         _ => search_impl(records, query, &opts.filter, now),
     };
+    // #12/#19: ranking boosts, applied before the fill and re-sorted
+    // (the sort is stable, so equal scores keep their BM25/hybrid
+    // order). The recency boost skips episodes — their recency already
+    // lives in the type decay.
+    if opts.recency_boost || !opts.pin_ids.is_empty() {
+        for s in ranked.iter_mut() {
+            if opts.recency_boost && s.record.rtype != RecordType::Episode {
+                s.score *= recency_factor(s.record.timestamp, now);
+            }
+            if opts.pin_ids.contains(&s.record.id) {
+                s.score *= PIN_BOOST;
+            }
+        }
+        ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
     // #3: value-density ranking re-sorts by score per token. The
     // denominator is the flat-cap estimate: the rank-scaled cap (#1)
     // depends on the final rank, so it cannot feed the sort. The sort
@@ -1682,7 +2073,7 @@ pub fn recall_with<'a>(
             db.total_cmp(&da)
         });
     }
-    let (mut picked, mut used) = fill_budget(ranked, max_tokens, opts);
+    let (mut picked, mut used) = fill_budget(ranked, max_tokens, opts, query, now);
     // #10: post-fill pruning drops a tail record whose query terms are
     // all covered by higher picked records.
     if opts.prune {
@@ -1691,6 +2082,18 @@ pub fn recall_with<'a>(
         if picked.len() != before {
             used = picked.iter().map(|s| s.cost_tokens).sum();
         }
+    }
+    // #14: MMR re-orders the picked set (the set and the tally are
+    // unchanged, only the order moves). A zero or out-of-range lambda
+    // — e.g. a direct lib caller that left the Default 0.0 — falls
+    // back to the default.
+    if opts.mmr {
+        let lambda = if (0.0..=1.0).contains(&opts.mmr_lambda) && opts.mmr_lambda > 0.0 {
+            opts.mmr_lambda
+        } else {
+            MMR_LAMBDA_DEFAULT
+        };
+        picked = mmr_reorder(picked, lambda);
     }
     (picked, used)
 }
@@ -1828,9 +2231,10 @@ pub fn hybrid_search_filtered<'a>(
         if let Some(r) = live.get(&id) {
             out.push(Scored {
                 record: r,
-                score: score * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                score: score * rank_multiplier(r, now),
                 cap_chars: None,
                 cost_tokens: 0,
+                chunk: None,
             });
         }
     }
@@ -1885,9 +2289,10 @@ pub fn vector_search<'a>(
             }
             out.push(Scored {
                 record: r,
-                score: best as f64 * salience_for_score(r) * type_decay(r.rtype, r.timestamp, now),
+                score: best as f64 * rank_multiplier(r, now),
                 cap_chars: None,
                 cost_tokens: 0,
+                chunk: None,
             });
         }
     }
@@ -1911,6 +2316,8 @@ fn hybrid_recall_impl<'a>(
             filter: Filter::tag(tag),
             ..Default::default()
         },
+        query,
+        now,
     )
 }
 
@@ -1956,7 +2363,6 @@ pub fn find_duplicate(records: &[Record], rtype: RecordType, text: &str, now: i6
     if norm.is_empty() {
         return None;
     }
-    let norm_set: HashSet<&str> = norm.split(' ').collect();
     for r in visible_records(records, now) {
         if r.rtype != rtype {
             continue;
@@ -1965,10 +2371,8 @@ pub fn find_duplicate(records: &[Record], rtype: RecordType, text: &str, now: i6
         if other == norm {
             return Some(r.id);
         }
-        let other_set: HashSet<&str> = other.split(' ').collect();
-        let inter = norm_set.intersection(&other_set).count();
-        let union = norm_set.union(&other_set).count();
-        if union > 0 && inter as f64 / union as f64 >= 0.9 {
+        // Same measure MMR (#14) uses, via the shared helper.
+        if word_set_jaccard(text, &r.text) >= 0.9 {
             return Some(r.id);
         }
     }
@@ -2069,6 +2473,26 @@ pub struct RecallLedgerEntry {
     /// Records returned, by type name (empty when none were returned).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub types: BTreeMap<String, usize>,
+    /// Ids of the records returned, in recall order (#19: pinning reads
+    /// them back). Old ledger lines without the field parse as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_ids: Vec<u64>,
+}
+
+/// The `n` most-returned record ids across ledger entries (#19),
+/// most returns first; ties break by lowest id, so the result is
+/// deterministic. The recall that writes its own entry does not count
+/// itself — pinning reads past recalls only.
+pub fn top_returned_ids(entries: &[RecallLedgerEntry], n: usize) -> Vec<u64> {
+    let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for e in entries {
+        for id in &e.record_ids {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(u64, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.into_iter().take(n).map(|(id, _)| id).collect()
 }
 
 /// Sibling ledger path for a data file: `memory.larp` -> `memory.larp.ledger`.
@@ -2681,6 +3105,7 @@ mod tests {
                 tokens_used: 100,
                 records: 2,
                 types: BTreeMap::from([("fact".to_string(), 2)]),
+                record_ids: vec![1, 2],
             },
             RecallLedgerEntry {
                 ts: 1_700_000_000 + 86_400,
@@ -2689,6 +3114,7 @@ mod tests {
                 tokens_used: 50,
                 records: 1,
                 types: BTreeMap::from([("episode".to_string(), 1)]),
+                record_ids: vec![3],
             },
             RecallLedgerEntry {
                 ts: 1_700_000_000 - 10 * 86_400,
@@ -2697,6 +3123,7 @@ mod tests {
                 tokens_used: 999,
                 records: 9,
                 types: BTreeMap::new(),
+                record_ids: vec![],
             },
         ];
         let now = 1_700_000_000 + 86_400;
@@ -2889,8 +3316,9 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.id, 1);
         // Fused score = RRF (0.35/61) x salience (0.9, stored as f32)
-        // x decay (1.0). The f32->f64 cast matters: 0.9f32 is not 0.9f64.
-        assert!((hits[0].score - (0.35 / 61.0 * 0.9f32 as f64)).abs() < 1e-12);
+        // x decay (1.0) x per-type salience (1.25 for a fact, #18). The
+        // f32->f64 cast matters: 0.9f32 is not 0.9f64.
+        assert!((hits[0].score - (0.35 / 61.0 * 0.9f32 as f64 * 1.25)).abs() < 1e-12);
         // No query vector / no sidecar: hybrid degrades to BM25.
         assert!(hybrid_search(&records, "unpaid bill", None, Some(&sc), None, 0).is_empty());
         assert!(

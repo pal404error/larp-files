@@ -78,7 +78,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 - **Stop-early on marginal score (#5, opt-in):** `larp recall
   --score-floor <f>` and MCP `score_floor` stop the fill before the first
   record below the floor, even when budget remains. No floor by default.
-  The floor is on the raw score (BM25 x salience), so useful floors are
+  The floor is on the raw score (BM25 x salience x type-decay x per-type
+  salience), so useful floors are
   small (e.g. 0.05–0.5 for single-term queries).
 - **Query-adaptive budget (#6):** when no explicit budget is given, the
   budget is inferred from the query: ≤3 words → 500 tokens, 4–10 words →
@@ -100,6 +101,82 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   dropped. Default-on was tried and reverted: with it on, plain recalls
   lose records (e.g. the second of two records sharing one query term),
   so it stays opt-in.
+- **Type-routed queries in the skill doc (#11):** the skill doc now routes
+  by intent — "what does the user like" → `types=[preference]`, "what
+  happened" → `types=[episode]`, "what is true / what was decided" →
+  `types=[fact]`, "what changed / what was corrected" →
+  `types=[correction]` — with one example each. No code change; the
+  routes are exercised by test.
+- **Recency-weighted salience (#12, opt-in):** `larp recall
+  --recency-boost` and MCP `recency_boost: true` multiply each
+  non-episode record's ranking score by `1.0 + 0.5 * exp(-age_days /
+  30)` — a record written today gets 1.5x, at 30 days ~1.18x, at 90 days
+  ~1.02x. Episodes are skipped: their recency already lives in the
+  episode decay, and applying both would double-count it. Measured on a
+  crafted old-vs-fresh pair: without the flag the 90-day-old record at
+  salience 0.9 wins, with it the fresh record at 0.7 wins. The 9-query
+  bench cannot show it (all records are the same age).
+- **Negative filters (#13):** `larp recall --exclude-type <t>` (repeatable)
+  and `--exclude-tag <t>` (repeatable), and MCP `exclude_types` /
+  `exclude_tags`, remove matching records before ranking — they never
+  reach the budget. Exclusion wins over `types`. Excluding everything
+  returns "no memories found" (MCP) / 0 records (CLI).
+- **Diversity (MMR) on recall (#14, opt-in):** `larp recall --mmr`
+  (with `--mmr-lambda <f>`, default 0.65) and MCP `mmr: true` (+
+  `mmr_lambda`) re-order the picked records greedily by maximal marginal
+  relevance: at each step the remaining record maximising `lambda *
+  normalised_score - (1 - lambda) * max Jaccard similarity to an
+  already-picked record` comes next (word-set Jaccard on the record text,
+  the same measure `find_duplicate` uses; scores are normalised by the top
+  picked score first). The set and the tally are unchanged, only the
+  order moves.
+- **Chunk-level recall (#15, opt-in):** `larp recall --chunk` and MCP
+  `chunk: true` return only the best ≤256-token chunk of a long record,
+  marked `[chunk i/n]`, instead of the whole record; the budget counts
+  only the chunk's tokens. Chunks split on sentence/line boundaries where
+  possible, never mid-word (a sentence over the limit is split on word
+  boundaries); the best chunk is the one with the best BM25 score against
+  the query, falling back to the first chunk when no chunk shares a query
+  term. `get` still returns the whole record. The splitter is a text
+  splitter, not the sidecar's chunking — the sidecar stores vectors only,
+  no spans.
+- **Two-pass recall (#16, opt-in):** `larp recall --semantic --two-pass`
+  and MCP `two_pass: true` (with `semantic: true`) run cheap BM25 first
+  and load the embedding model only when BM25 finds nothing. On a keyword
+  query the result equals the BM25-only recall and no `.vec` sidecar is
+  created; on a paraphrase BM25 misses, the semantic leg runs and finds
+  it.
+- **Score floor (#17):** no second mechanism — #17 shares #5's floor.
+  Verified on the MCP path (plain and semantic legs); the floor lives in
+  the budget fill, which every recall path shares, so a sub-floor record
+  cannot reach the output with budget remaining on any of them. Note the
+  floor is on the raw score: hybrid RRF-fused scores run ~10x smaller
+  than BM25 scores (~0.015 vs ~0.2 here), so a floor tuned for BM25 is
+  far stricter on the semantic path and must be set on the hybrid scale.
+  `list` has no relevance score, so no floor applies there.
+- **Per-type salience defaults (#18):** the ranking multiplier is now
+  correction 1.5x, fact 1.25x, preference 1.1x, episode 1.0x, so at equal
+  BM25 score the order is correction > fact > preference > episode. The
+  multipliers are small, so a strong episode match still beats a weak
+  correction. Bench: hybrid hit@1 7/9 before and after (the corpus is
+  all-fact, so the multipliers cancel there); the type-order scenario in
+  the bench prints `correction fact preference episode`.
+- **Golden-record pinning (#19, opt-in):** ledger entries now record the
+  ids of the records each recall returned, and `top_returned_ids` computes
+  the 5 most-returned ids. `larp recall --pin-top` and MCP `pin_top: true`
+  boost those ids by 1.25x and stop the fill early once the pinned records
+  picked so far cover every query term (same "covered" definition as
+  #10's pruning). No-op with an empty ledger. Measured: after three
+  recalls returning record 2, a `--pin-top` recall returns only record 2
+  where a plain recall returns three.
+- **Query-length-aware k (#20, default):** the fill caps the number of
+  records picked by query word count — 1–2 words at most 3 records, 3–6
+  words at most 5, longer queries capped by the token budget alone. An
+  empty query is uncapped (it is a "show me everything" recall, not a
+  short query). Bench: the default fill-order row is unchanged (hit@1
+  7/9, any-hit@5 8/9); the value-density diagnostic row's any-hit@5 drops
+  8/9 → 6/9, because the 3-record cap cuts the density re-ordering's tail
+  on short queries.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.
