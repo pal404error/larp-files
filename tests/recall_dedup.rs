@@ -7,7 +7,7 @@
 //! only when a model dir is configured here.
 
 use larp_memory::embed::{cosine, model_dir, OnnxEmbedder};
-use larp_memory::sidecar::{Embedder, Sidecar, SidecarHeader};
+use larp_memory::sidecar::{Embedder, Quantisation, Sidecar, SidecarHeader};
 use larp_memory::{
     append_record, apply_dedup, compact_merge_tombstones, dedup_dry_run, distill_medoid,
     find_clusters, find_duplicate_scored, forget_marker, live_records, now_unix, read_file,
@@ -672,6 +672,7 @@ fn find_vector_duplicates_flags_near_identical_vectors() {
     // Synthetic sidecar: no model needed — the vectors are crafted.
     let header = SidecarHeader {
         dim: 4,
+        quant: Quantisation::Fp32,
         model_id: "test".to_string(),
         source_mtime_ns: 0,
         source_len: 0,
@@ -693,6 +694,7 @@ fn find_vector_duplicates_flags_near_identical_vectors() {
     // Records with no vectors are never flagged.
     let mut empty = Sidecar::new(SidecarHeader {
         dim: 4,
+        quant: Quantisation::Fp32,
         model_id: "test".to_string(),
         source_mtime_ns: 0,
         source_len: 0,

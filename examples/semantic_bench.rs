@@ -13,7 +13,7 @@
 //! gold on keywords alone.
 
 use larp_memory::embed::OnnxEmbedder;
-use larp_memory::sidecar::{build_index, read_sidecar, sidecar_path, Embedder};
+use larp_memory::sidecar::{build_index, read_sidecar, sidecar_path, Embedder, Quantisation};
 use larp_memory::{
     append_record, hybrid_search, now_unix, read_file, recall_with, search, vector_search,
     RecallOptions, Record, RecordType,
@@ -74,7 +74,13 @@ fn main() {
             std::process::exit(1);
         }
     };
-    build_index(&file, &embedder, false).unwrap();
+    // Sidecar quantisation for this run (#33/#34): LARP_BENCH_QUANT
+    // fp32|fp16|int8, default fp16 — the `larp index` default.
+    let quant = std::env::var("LARP_BENCH_QUANT")
+        .ok()
+        .and_then(|v| Quantisation::parse(&v))
+        .unwrap_or_default();
+    build_index(&file, &embedder, false, quant).unwrap();
     let sidecar = read_sidecar(&sidecar_path(&file)).unwrap().unwrap();
     let data = read_file(&file).unwrap();
     let records = &data.records;
@@ -165,7 +171,10 @@ fn main() {
         );
     }
     println!();
-    println!("queries: {n} (4 keyword, 3 paraphrase, 2 trap), records: 16 (12 short, 4 long)");
+    println!(
+        "queries: {n} (4 keyword, 3 paraphrase, 2 trap), records: 16 (12 short, 4 long), sidecar quantisation: {}",
+        quant.name()
+    );
     println!("| leg    | hit@1 | any-hit@5 | R@10 |");
     println!("|--------|-------|-----------|------|");
     println!("| BM25   | {bm25_hit1}/{n} | {bm25_hit5}/{n} | {bm25_hit10}/{n} |");

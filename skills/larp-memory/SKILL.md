@@ -42,7 +42,11 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   new text, and the reply is `merged #<old> into #<new>`. Exact
   duplicates still return the existing id. Text is normalised on
   write (trimmed, blank-line runs collapsed, trailing `...`/`!!!`
-  collapsed to one mark). Episodes expire after 30 days unless
+  collapsed to one mark); a leading question portion is also stripped
+  when the split is unambiguous (`Q:`/`Question:` + `A:`/`Answer:`, or
+  a first paragraph that is entirely one question followed by the
+  answer — the question is already in the conversation, so only the
+  answer is stored). Episodes expire after 30 days unless
   `ttl_secs` is given; facts, preferences and corrections live forever
   by default. Returns the id only (`stored #<id>`), never the text.
 - `recall` — retrieve memories. Arguments: `query`, `max_tokens`
@@ -129,6 +133,8 @@ larp recall --semantic --two-pass rust   # BM25 first; semantic leg only on a mi
 larp list --limit 20        # newest first; `next cursor: <id>` pages on
 larp tokens                 # recall spend, last 7 days by day/type/query
 larp index                   # build the vector index for semantic recall
+larp index --quant int8      # same, with int8 vectors (4x smaller sidecar; fp16 is the default, fp32 is exact)
+larp dict                    # train a shared zstd dictionary from this file's own records (<file>.dict); new records compress with it
 larp recall --semantic --max-tokens 2000 unpaid bill   # finds paraphrases
 larp stats        # counts, size, live vs superseded, token estimate
 larp compact      # drop expired/superseded records

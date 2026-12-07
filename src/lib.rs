@@ -581,6 +581,8 @@ pub fn display_text_mode(r: &Record, max_chars: Option<usize>, mode: TruncateMod
 /// the CLI and the MCP `remember` store the same canonical form:
 ///
 /// - leading/trailing whitespace trimmed;
+/// - a leading question portion stripped when the split is unambiguous
+///   (#38 — see [`strip_leading_question`]);
 /// - runs of blank lines collapsed to a single blank line (each line's
 ///   trailing whitespace trimmed; leading indentation kept);
 /// - a trailing run of two or more of `.` `!` `?` collapsed to its last
@@ -591,6 +593,7 @@ pub fn display_text_mode(r: &Record, max_chars: Option<usize>, mode: TruncateMod
 /// re-remember of the same text now matches the stored one.
 pub fn normalise_text(text: &str) -> String {
     let trimmed = text.trim();
+    let trimmed = strip_leading_question(trimmed);
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_blank = false;
     for line in trimmed.lines() {
@@ -617,6 +620,132 @@ pub fn normalise_text(text: &str) -> String {
         out.push(last as char);
     }
     out
+}
+
+/// The text after an `A:` / `Answer:` marker on one line, when the marker
+/// is at the start of the line or follows the question on the same line
+/// (`Q: what is X? A: it is Y`). Returns the byte offset just past the
+/// marker (and its following whitespace), or None.
+///
+/// A mid-line marker only counts after the line's first `?`, so a
+/// question that itself contains " a: " (`Q: what is a: test?`) is not
+/// mistaken for a question-plus-answer line.
+fn answer_marker_rest(line: &str) -> Option<usize> {
+    // At the start of the line: `A: ...` or `Answer: ...`.
+    let lower = line.to_ascii_lowercase();
+    for prefix in ["a:", "answer:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return Some(line.len() - rest.len());
+        }
+    }
+    // After the question on the same line: `...? A: ...`. Only the exact
+    // ` A: ` / ` Answer: ` spellings count, so a word ending in "a"
+    // followed by a colon elsewhere in the text cannot false-positive.
+    let after_q = line.find('?').map_or("", |i| &line[i + 1..]);
+    let after_q_lower = after_q.to_ascii_lowercase();
+    for marker in [" a: ", " answer: "] {
+        if let Some(pos) = after_q_lower.find(marker) {
+            return Some(line.len() - after_q.len() + pos + marker.len());
+        }
+    }
+    None
+}
+
+/// Strip a leading question portion (#38): MCP `remember` sometimes
+/// stores question + answer, and the question is already in the
+/// conversation, so only the answer is kept. CONSERVATIVE — the text is
+/// returned unchanged unless the split is unambiguous:
+///
+/// - an explicit `Q:` / `Question:` first line, with the answer after an
+///   `A:` / `Answer:` marker (same line or a later line) or after the
+///   first blank line;
+/// - otherwise, a first paragraph that is entirely a single question
+///   (ends with `?`, no `.` / `!` / other `?` before it) followed by
+///   another paragraph.
+///
+/// A memory that IS only a question has no answer to keep and is stored
+/// as-is; ordinary text with a `?` mid-text never matches either shape.
+fn strip_leading_question(text: &str) -> &str {
+    let first_end = text.find('\n').unwrap_or(text.len());
+    let first_line = &text[..first_end];
+    let first_lower = first_line.to_ascii_lowercase();
+    let q_start = first_lower
+        .strip_prefix("q:")
+        .or_else(|| first_lower.strip_prefix("question:"))
+        .map(|rest| first_line.len() - rest.len());
+    if let Some(q_start) = q_start {
+        let q_rest = &first_line[q_start..];
+        // Same-line answer: `Q: what is X? A: it is Y`.
+        if let Some(at) = answer_marker_rest(q_rest) {
+            if !q_rest[at..].trim().is_empty() {
+                return text[q_start + at..].trim();
+            }
+        }
+        // Answer on a later line, after an `A:` / `Answer:` line.
+        // Start past the newline that ends the first line, so the
+        // remainder's leading empty line is not mistaken for a
+        // blank-line separator.
+        let rest_start = (first_end + 1).min(text.len());
+        let mut off = rest_start;
+        for line in text[rest_start..].lines() {
+            let line_start = off;
+            off += line.len() + 1;
+            if let Some(at) = answer_marker_rest(line) {
+                let ans = line[at..].trim();
+                let tail = if ans.is_empty() {
+                    text[off.min(text.len())..].trim()
+                } else {
+                    text[line_start + at..].trim()
+                };
+                if !tail.is_empty() {
+                    return tail;
+                }
+                return text;
+            }
+            if line.trim().is_empty() {
+                let tail = text[off.min(text.len())..].trim();
+                if !tail.is_empty() {
+                    return tail;
+                }
+                return text;
+            }
+        }
+        return text;
+    }
+    // No explicit prefix: the first paragraph must be entirely a single
+    // question, with an answer paragraph after it.
+    let Some(para_end) = first_paragraph_end(text) else {
+        return text;
+    };
+    let para = text[..para_end].trim();
+    let tail = text[para_end..].trim();
+    if tail.is_empty() || !para.ends_with('?') {
+        return text;
+    }
+    let body = &para[..para.len() - 1];
+    if body.contains(['.', '!', '?']) {
+        return text;
+    }
+    tail
+}
+
+/// Byte offset of the end of the first paragraph: the start of the first
+/// blank line (an empty line, or a line with only whitespace), or None
+/// when the text is a single paragraph.
+fn first_paragraph_end(text: &str) -> Option<usize> {
+    let mut off = 0;
+    while let Some(nl) = text[off..].find('\n') {
+        let line_end = off + nl;
+        let next_start = line_end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map_or(text.len(), |i| next_start + i);
+        if text[next_start..next_end].trim().is_empty() {
+            return Some(line_end);
+        }
+        off = next_start;
+    }
+    None
 }
 
 /// One-line summary of a record's text, for recall that returns summaries
@@ -759,9 +888,48 @@ fn header_bytes() -> Vec<u8> {
     header
 }
 
+/// Compression level by record type (#32): cold episodes get zstd 19,
+/// everything else level 3. Decompression cost is level-independent
+/// (measured on a natural-prose episode: 742 µs vs 789 µs per 100
+/// decodes, noise), so the extra encode time is paid once at write.
+/// No format change: the zstd frame header carries the level, so the
+/// reader never needs it stored. "Cold" is the episode type here —
+/// age-based coldness would need extra tracking.
+pub fn compression_level(rtype: RecordType) -> i32 {
+    match rtype {
+        RecordType::Episode => 19,
+        _ => 3,
+    }
+}
+
+/// Compress one record payload at the record's level (#32), with the
+/// file's shared dictionary when one exists (#31). Long-distance
+/// matching (#39) is deliberately NOT enabled here: measured on
+/// log-like, 8 MB far-apart and 16 MB far-apart corpora it is 2.8–14.5%
+/// worse than plain level 3 in one-shot compression, where the window
+/// already spans the input.
+fn compress_payload(payload: &[u8], level: i32, dict: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    match dict {
+        Some(d) => {
+            let mut c =
+                zstd::bulk::Compressor::with_dictionary(level, d).map_err(|e| e.to_string())?;
+            c.compress(payload).map_err(|e| e.to_string())
+        }
+        None => zstd::bulk::compress(payload, level).map_err(|e| e.to_string()),
+    }
+}
+
 /// Encode one record as a v3 frame. The payload is zstd-compressed unless
 /// compression would not shrink it, in which case it is stored raw.
+/// `dict` is the file's shared dictionary (#31), or None: a frame
+/// compressed with a dictionary carries its dict id in the zstd header,
+/// so the reader knows to load it — the `.larp` format itself is
+/// unchanged (no SPEC change, no version bump).
 fn encode_frame_v3(r: &Record) -> Result<Vec<u8>, String> {
+    encode_frame_v3_with(r, None)
+}
+
+fn encode_frame_v3_with(r: &Record, dict: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let payload = encode_record_v3(r);
     // The reader rejects any record decoding beyond MAX_RECORD_BYTES and
     // treats it as a torn tail, which hides every later record. Never
@@ -773,7 +941,7 @@ fn encode_frame_v3(r: &Record) -> Result<Vec<u8>, String> {
             MAX_RECORD_BYTES
         ));
     }
-    let compressed = zstd::bulk::compress(&payload, 3).map_err(|e| e.to_string())?;
+    let compressed = compress_payload(&payload, compression_level(r.rtype), dict)?;
     let (stored, flags) = if compressed.len() < payload.len() {
         (compressed, FLAG_COMPRESSED)
     } else {
@@ -807,8 +975,174 @@ fn decoded_budget_error() -> String {
     )
 }
 
+/// Sibling path of a file's shared dictionary: `memory.larp` ->
+/// `memory.larp.dict` (#31).
+pub fn dict_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".dict");
+    PathBuf::from(s)
+}
+
+/// Size of a trained per-file dictionary (#31), in bytes. MEASURED, not
+/// tuned by feel: a 512-byte dictionary wins on both the file's own
+/// vocabulary (54.4% of plain zstd at level 3 on held-out records from
+/// the same distribution) and on clearly different vocabularies
+/// (87.5% on cooking/gardening/sailing text, 90.7% on medical/legal
+/// text). A 1 KiB dictionary wins bigger on the file's own text
+/// (~19% of plain) but LOSES on held-out text (~117% of plain) — the
+/// longer file-specific substrings mislead the matcher on foreign
+/// text — so the small dictionary is the one that ships.
+pub const DICT_SIZE: usize = 512;
+
+/// Minimum total record-payload bytes a file needs before a dictionary
+/// can be trained from it (#31).
+pub const DICT_MIN_SAMPLE_BYTES: usize = 8192;
+
+/// zstd dictionary magic, little-endian (0xEC30A437).
+const ZSTD_DICT_MAGIC: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
+
+/// Load the file's shared dictionary sidecar (#31), when it exists and
+/// parses as a zstd dictionary. A missing or unparsable sidecar loads
+/// as None, so files without a dictionary read and write exactly as
+/// before.
+///
+/// NOTE the asymmetry with the `.vec` sidecar: the `.vec` is a
+/// rebuildable cache, but the `.dict` is load-bearing — a frame
+/// compressed with a dictionary needs that dictionary to decode. Keep
+/// the `.dict` next to the `.larp` file; `larp dict --force` retrains
+/// only with a save-first backup and a full rewrite, so no frame is
+/// ever left pointing at a dictionary that no longer exists.
+pub fn load_dict(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(dict_path(path)).ok()?;
+    if bytes.len() < 4 || bytes[..4] != ZSTD_DICT_MAGIC {
+        return None;
+    }
+    // A magic prefix alone is not a dictionary: refuse bytes zstd
+    // itself cannot load, so a corrupt sidecar degrades to "no dict"
+    // instead of breaking every later read.
+    zstd::dict::DecoderDictionary::try_copy(&bytes).ok()?;
+    Some(bytes)
+}
+
+/// Result of training a per-file dictionary (#31).
+pub struct DictReport {
+    /// Dictionary bytes written.
+    pub dict_bytes: usize,
+    /// Records the dictionary was trained on.
+    pub records: usize,
+    /// Total sample (record payload) bytes trained on.
+    pub sample_bytes: usize,
+    /// True when an existing dictionary was replaced and the file was
+    /// rewritten so every frame matches the new dictionary.
+    pub rewritten: bool,
+    /// Save-first backup of the `.larp` file before a rewrite, if any.
+    pub backup: Option<PathBuf>,
+}
+
+/// Train a shared zstd dictionary from the file's own records (#31)
+/// and store it as the `<file>.dict` sidecar. New records are then
+/// compressed with it; files without a dictionary keep working
+/// exactly as before, and existing frames are left untouched.
+///
+/// The dictionary is trained on the file's own record payloads, so
+/// the vocabulary it learns IS the file's vocabulary — the held-out
+/// penalty that killed the v1.2 static dictionary does not apply to
+/// records from the same distribution, and the 512-byte cap keeps it
+/// winning even on foreign vocabulary (see [`DICT_SIZE`]).
+///
+/// Retraining over an existing dictionary (`force`) rewrites the whole
+/// file so every frame matches the new dictionary: old frames would
+/// otherwise point at a dictionary that no longer exists. The old
+/// `.larp` and old `.dict` are saved first (`<file>.pre-dict-<ts>`,
+/// `<file>.dict-backup-<ts>`), and the rewrite is verified by
+/// re-reading the file before success is reported. The two-file
+/// update is not crash-atomic — a crash between the dictionary write
+/// and the file rewrite leaves the backups as the recovery path —
+/// which is why retraining is an explicit `--force`, never automatic.
+pub fn train_dict(path: &Path, force: bool) -> Result<DictReport, String> {
+    let data = read_file(path)?;
+    if data.records.is_empty() {
+        return Err("no records to train a dictionary from".to_string());
+    }
+    let mut samples = Vec::new();
+    let mut sizes = Vec::with_capacity(data.records.len());
+    for r in &data.records {
+        let payload = encode_record_v3(r);
+        sizes.push(payload.len());
+        samples.extend_from_slice(&payload);
+    }
+    let sample_bytes = samples.len();
+    if sample_bytes < DICT_MIN_SAMPLE_BYTES {
+        return Err(format!(
+            "not enough record text to train a dictionary: {sample_bytes} bytes, need at least {DICT_MIN_SAMPLE_BYTES}"
+        ));
+    }
+    let mut dict_buf = vec![0u8; DICT_SIZE];
+    let trained = zstd::zstd_safe::train_from_buffer(&mut dict_buf, &samples, &sizes)
+        .map_err(|e| format!("dictionary training failed: {e}"))?;
+    let dict = dict_buf[..trained].to_vec();
+    let existing = load_dict(path);
+    if existing.is_some() && !force {
+        return Err(
+            "a dictionary already exists for this file; use --force to retrain (rewrites the file with a save-first backup)".to_string(),
+        );
+    }
+    let mut backup = None;
+    let mut rewritten = false;
+    if existing.is_some() {
+        let old_larp = std::fs::read(path).map_err(|e| e.to_string())?;
+        let pre_dict = save_sibling_backup(path, "pre-dict", &old_larp)?;
+        let old_dict = std::fs::read(dict_path(path)).map_err(|e| e.to_string())?;
+        let dict_backup = save_sibling_backup(path, "dict-backup", &old_dict)?;
+        backup = Some(pre_dict);
+        write_bytes_atomic(&dict_path(path), &dict)?;
+        write_file(path, &data.records)?;
+        // Verify the rewrite decodes with the new dictionary before
+        // reporting success; on failure restore the backups.
+        match read_file(path) {
+            Ok(check) if check.records.len() == data.records.len() => {
+                rewritten = true;
+            }
+            _ => {
+                if let Some(b) = &backup {
+                    let _ = std::fs::copy(b, path);
+                    let _ = std::fs::copy(&dict_backup, dict_path(path));
+                }
+                return Err(
+                    "rewrite with the new dictionary failed verification; backups restored"
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        write_bytes_atomic(&dict_path(path), &dict)?;
+    }
+    Ok(DictReport {
+        dict_bytes: trained,
+        records: data.records.len(),
+        sample_bytes,
+        rewritten,
+        backup,
+    })
+}
+
 fn decompress_capped(data: &[u8]) -> Option<Vec<u8>> {
-    let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(data)).ok()?;
+    decompress_capped_with(data, None)
+}
+
+/// As [`decompress_capped`], but with the file's shared dictionary (#31)
+/// when one exists. A frame compressed without a dictionary ignores the
+/// loaded dictionary (the zstd header carries no dict id for it), so
+/// passing the dict for every v3 frame is safe; a frame compressed WITH
+/// a dictionary fails without it, which the caller treats as torn.
+fn decompress_capped_with(data: &[u8], dict: Option<&[u8]>) -> Option<Vec<u8>> {
+    // `with_dictionary` with an empty dictionary is the plain decoder
+    // (an empty dict means "no dictionary"), and it keeps both arms the
+    // same type — `Decoder::new` wraps the reader in a BufReader and
+    // `with_dictionary` does not.
+    let decoder =
+        zstd::stream::Decoder::with_dictionary(std::io::Cursor::new(data), dict.unwrap_or(&[]))
+            .ok()?;
     let mut out = Vec::new();
     decoder
         .take(MAX_RECORD_BYTES + 1)
@@ -863,6 +1197,13 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
     if !(MIN_READER_VERSION..=FORMAT_VERSION).contains(&version) {
         return Err(format!("unsupported .larp format version: {version}"));
     }
+    // The file's shared dictionary (#31), when one exists: v3 frames
+    // compressed with it need it to decode. A missing or unparsable
+    // sidecar loads as None, so files without a dict read exactly as
+    // before — but a dict-compressed frame whose dict is gone reads as
+    // torn, which is why `larp dict` retrains only with a save-first
+    // backup and a rewrite (see `train_dict`).
+    let dict = load_dict(path);
     let mut records = Vec::new();
     let mut torn = false;
     let mut off = 8usize;
@@ -918,7 +1259,7 @@ pub fn read_file(path: &Path) -> Result<FileData, String> {
                 break;
             }
             let payload = if flags & FLAG_COMPRESSED != 0 {
-                match decompress_capped(stored) {
+                match decompress_capped_with(stored, dict.as_deref()) {
                     Some(p) => {
                         decoded_total = decoded_total.saturating_add(p.len() as u64);
                         if decoded_total > MAX_TOTAL_DECODED_BYTES {
@@ -1174,9 +1515,10 @@ pub fn write_file(path: &Path, records: &[Record]) -> Result<(), String> {
 }
 
 fn write_file_inner(path: &Path, records: &[Record]) -> Result<(), String> {
+    let dict = load_dict(path);
     let mut bytes = header_bytes();
     for r in records {
-        bytes.extend_from_slice(&encode_frame_v3(r)?);
+        bytes.extend_from_slice(&encode_frame_v3_with(r, dict.as_deref())?);
     }
     write_bytes_atomic(path, &bytes)
 }
@@ -1208,10 +1550,11 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.to_string()),
     };
+    let dict = load_dict(path);
     if raw.is_empty() {
         record.id = 1;
         let mut bytes = header_bytes();
-        bytes.extend_from_slice(&encode_frame_v3(&record)?);
+        bytes.extend_from_slice(&encode_frame_v3_with(&record, dict.as_deref())?);
         write_bytes_atomic(path, &bytes)?;
         return Ok(1);
     }
@@ -1240,7 +1583,7 @@ fn append_inner(path: &Path, mut record: Record) -> Result<u64, String> {
         }
         let next_id = next_record_id(max_id)?;
         record.id = next_id;
-        let frame = encode_frame_v3(&record)?;
+        let frame = encode_frame_v3_with(&record, dict.as_deref())?;
         let mut f = OpenOptions::new()
             .append(true)
             .open(path)
@@ -3709,6 +4052,47 @@ mod tests {
     }
 
     #[test]
+    fn normalise_text_strips_leading_question_only_when_unambiguous() {
+        // #38: explicit Q:/A: markers.
+        assert_eq!(normalise_text("Q: what is X?\nA: it is Y"), "it is Y");
+        assert_eq!(
+            normalise_text("Question: what is X?\n\nIt is Y."),
+            "It is Y."
+        );
+        assert_eq!(normalise_text("Q: what is X? A: it is Y"), "it is Y");
+        assert_eq!(normalise_text("Q: what is X?\nAnswer: it is Y"), "it is Y");
+        // First paragraph entirely a single question, answer follows.
+        assert_eq!(
+            normalise_text("What is the capital of France?\n\nParis."),
+            "Paris."
+        );
+        // A memory that IS only a question is stored as-is.
+        assert_eq!(normalise_text("What is X?"), "What is X?");
+        assert_eq!(normalise_text("Q: what is X?"), "Q: what is X?");
+        // Ordinary text with a `?` mid-text is untouched.
+        assert_eq!(
+            normalise_text("Is this real? Probably not. The user likes rust."),
+            "Is this real? Probably not. The user likes rust."
+        );
+        assert_eq!(
+            normalise_text("The user asked: what is rust? The answer is a language."),
+            "The user asked: what is rust? The answer is a language."
+        );
+        // Two questions in the first paragraph: not a single question.
+        assert_eq!(
+            normalise_text("What is X? And what is Y?\n\nBoth are Z."),
+            "What is X? And what is Y?\n\nBoth are Z."
+        );
+        // Q: with no answer after it: untouched.
+        assert_eq!(
+            normalise_text("Q: what is X?\nStill the same question, continued."),
+            "Q: what is X?\nStill the same question, continued."
+        );
+        // " a: " inside the question itself is not an answer marker.
+        assert_eq!(normalise_text("Q: what is a: test?"), "Q: what is a: test?");
+    }
+
+    #[test]
     fn cap_marker_is_short_and_budgeted_at_three_tokens() {
         // #9: "… [+N…]" replaces the old "~10 token" marker; the record
         // line still carries #<id>, so `get` stays discoverable.
@@ -3858,6 +4242,7 @@ mod tests {
     fn stub_sidecar(pairs: &[(u64, Vec<Vec<f32>>)]) -> sidecar::Sidecar {
         let header = sidecar::SidecarHeader {
             dim: 2,
+            quant: sidecar::Quantisation::Fp32,
             model_id: "test/stub".to_string(),
             source_mtime_ns: 0,
             source_len: 0,

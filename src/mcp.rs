@@ -10,7 +10,9 @@
 //! answered is the one this server implements, not the client's echo.
 
 use larp_memory::embed::OnnxEmbedder;
-use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
+use larp_memory::sidecar::{
+    build_index, file_stat, read_sidecar, sidecar_path, Embedder, Quantisation, Sidecar,
+};
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, budget_preset, default_ttl, display_tags,
     display_text_mode, forget_marker, live_records, now_unix, picked_display_text, read_file,
@@ -191,7 +193,14 @@ impl VecCache {
         let (mtime_ns, file_len) = file_stat(file)?;
         let vec_path = sidecar_path(file);
         if let Ok(Some(sc)) = read_sidecar(&vec_path) {
-            if sc.is_fresh(&model_id, dim, mtime_ns, file_len, record_count as u64) {
+            if sc.is_fresh(
+                &model_id,
+                dim,
+                Quantisation::default(),
+                mtime_ns,
+                file_len,
+                record_count as u64,
+            ) {
                 let rc = std::rc::Rc::new(sc);
                 self.sidecar = Some(std::rc::Rc::clone(&rc));
                 self.mtime = mtime;
@@ -202,7 +211,7 @@ impl VecCache {
         }
         {
             let e = self.embedder()?;
-            build_index(file, e, false)?;
+            build_index(file, e, false, Quantisation::default())?;
         }
         let sc = read_sidecar(&vec_path)?.ok_or_else(|| "index produced no sidecar".to_string())?;
         let rc = std::rc::Rc::new(sc);

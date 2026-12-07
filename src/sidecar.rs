@@ -16,7 +16,161 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const SIDECAR_MAGIC: &[u8; 4] = b"LARV";
-pub const SIDECAR_VERSION: u16 = 1;
+/// Sidecar version 2 (#33/#34): v1 stored fp32 vectors only; v2 adds a
+/// quantisation byte to the header (0 = fp32, 1 = fp16, 2 = int8). A v1
+/// sidecar fails the version check in `SidecarHeader::decode` and is
+/// treated as stale — rebuilt automatically, the same as any other
+/// stale sidecar. The sidecar is a cache, so no migration is needed.
+pub const SIDECAR_VERSION: u16 = 2;
+
+/// How chunk vectors are stored in a v2 sidecar (#33/#34). The in-memory
+/// representation stays f32; quantisation applies only at encode/decode
+/// time, so an incremental build can re-encode existing vectors at a new
+/// quantisation without re-embedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quantisation {
+    /// 2 bytes per component (default, #33): halves the sidecar vs fp32.
+    #[default]
+    Fp16,
+    /// 4 bytes per component (v1 layout, kept for exactness).
+    Fp32,
+    /// 1 byte per component + one f32 scale per vector (#34): a quarter
+    /// of fp32. Opt-in: the ranking is robust to it at 384 dimensions,
+    /// but the 9-query bench shows a small hit (see `docs/BENCHMARKS.md`).
+    Int8,
+}
+
+impl Quantisation {
+    pub fn code(self) -> u8 {
+        match self {
+            Quantisation::Fp32 => 0,
+            Quantisation::Fp16 => 1,
+            Quantisation::Int8 => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Quantisation> {
+        match code {
+            0 => Some(Quantisation::Fp32),
+            1 => Some(Quantisation::Fp16),
+            2 => Some(Quantisation::Int8),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantisation::Fp32 => "fp32",
+            Quantisation::Fp16 => "fp16",
+            Quantisation::Int8 => "int8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Quantisation> {
+        match s.to_ascii_lowercase().as_str() {
+            "fp32" => Some(Quantisation::Fp32),
+            "fp16" => Some(Quantisation::Fp16),
+            "int8" => Some(Quantisation::Int8),
+            _ => None,
+        }
+    }
+}
+
+/// f32 -> IEEE 754 binary16 bits, round-to-nearest-even (#33).
+/// Implemented by hand: the `half` crate is not in the dependency tree,
+/// and this batch adds no new crates. Inf maps to inf, NaN to a
+/// canonical quiet NaN, overflow to inf, underflow to (signed) zero.
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return if mant == 0 {
+            sign | 0x7C00 // inf
+        } else {
+            sign | 0x7E00 // canonical quiet NaN
+        };
+    }
+    let e = exp - 112; // fp16 bias is 15, f32 bias is 127: 127 - 15
+    if e >= 31 {
+        return sign | 0x7C00; // overflow -> inf
+    }
+    if e <= 0 {
+        // Subnormal fp16 (or zero).
+        if e < -10 {
+            return sign; // too small even for the smallest subnormal
+        }
+        let m = mant | 0x0080_0000; // restore the hidden bit
+        let shift = (14 - e) as u32;
+        // Round-to-nearest-even: add half-minus-one plus the lsb of
+        // the kept part, then shift. A tie rounds to even.
+        let lsb = (m >> shift) & 1;
+        let rounded = (m + (1u32 << (shift - 1)) - 1 + lsb) >> shift;
+        if rounded == 0x400 {
+            return sign | 0x0400; // rounded up to the smallest normal
+        }
+        return sign | rounded as u16;
+    }
+    // Normal: round the 23-bit mantissa to 10 bits, nearest-even.
+    let rounded = (mant + 0xFFF + ((mant >> 13) & 1)) >> 13;
+    if rounded == 0x400 {
+        // Mantissa overflow carries into the exponent.
+        if e + 1 >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | rounded as u16
+}
+
+/// IEEE 754 binary16 bits -> f32 (#33). Exact for every fp16 value.
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = (bits & 0x3FF) as u32;
+    let out = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                // Subnormal: normalise. Value is mant * 2^-24.
+                let mut e = -14i32;
+                let mut m = mant;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3FF;
+                sign | (((e + 127) as u32) << 23) | (m << 13)
+            }
+        }
+        31 => sign | 0x7F80_0000 | (mant << 13), // inf / NaN
+        _ => sign | (((exp as u32) + 112) << 23) | (mant << 13),
+    };
+    f32::from_bits(out)
+}
+
+/// Quantise one vector to int8 (#34): per-vector scale `max_abs / 127`,
+/// values rounded to the nearest integer in [-127, 127]. An all-zero
+/// vector gets scale 0 and all-zero codes.
+fn quantise_int8(vec: &[f32]) -> (f32, Vec<i8>) {
+    let max = vec.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    if max == 0.0 {
+        return (0.0, vec![0i8; vec.len()]);
+    }
+    let scale = max / 127.0;
+    let codes = vec
+        .iter()
+        .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (scale, codes)
+}
+
+/// Dequantise one int8 vector (#34): `code * scale`.
+fn dequantise_int8(scale: f32, codes: &[i8]) -> Vec<f32> {
+    codes.iter().map(|&c| c as f32 * scale).collect()
+}
 
 /// The embedder a sidecar build needs. Implemented by the ONNX runtime in
 /// `embed.rs` (Phase 2); tests use a stub. Chunking lives here: the
@@ -52,6 +206,8 @@ pub fn file_stat(path: &Path) -> Result<(u64, u64), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarHeader {
     pub dim: u16,
+    /// v2 only: how vectors are stored (0 = fp32, 1 = fp16, 2 = int8).
+    pub quant: Quantisation,
     pub model_id: String,
     pub source_mtime_ns: u64,
     pub source_len: u64,
@@ -64,6 +220,7 @@ impl SidecarHeader {
         out.extend_from_slice(SIDECAR_MAGIC);
         out.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
         out.extend_from_slice(&self.dim.to_le_bytes());
+        out.push(self.quant.code());
         put_uvarint(&mut out, self.model_id.len() as u64);
         out.extend_from_slice(self.model_id.as_bytes());
         out.extend_from_slice(&self.source_mtime_ns.to_le_bytes());
@@ -76,7 +233,7 @@ impl SidecarHeader {
     /// the offset just past it. None on bad magic, unsupported version,
     /// or truncation.
     fn decode(bytes: &[u8]) -> Option<(SidecarHeader, usize)> {
-        if bytes.len() < 8 || &bytes[0..4] != SIDECAR_MAGIC {
+        if bytes.len() < 9 || &bytes[0..4] != SIDECAR_MAGIC {
             return None;
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
@@ -84,7 +241,8 @@ impl SidecarHeader {
             return None;
         }
         let dim = u16::from_le_bytes(bytes[6..8].try_into().ok()?);
-        let mut off = 8usize;
+        let quant = Quantisation::from_code(bytes[8])?;
+        let mut off = 9usize;
         let model_len = get_uvarint(bytes, &mut off)? as usize;
         let model_bytes = get_bytes(bytes, &mut off, model_len)?;
         let model_id = String::from_utf8(model_bytes.to_vec()).ok()?;
@@ -94,6 +252,7 @@ impl SidecarHeader {
         Some((
             SidecarHeader {
                 dim,
+                quant,
                 model_id,
                 source_mtime_ns: mtime,
                 source_len: len,
@@ -120,18 +279,22 @@ impl Sidecar {
         }
     }
 
-    /// True when this sidecar matches the given embedder and `.larp`
-    /// file state. Any mismatch means stale: rebuild, never repair.
+    /// True when this sidecar matches the given embedder, `.larp`
+    /// file state, and quantisation. Any mismatch means stale: rebuild,
+    /// never repair. (A quantisation mismatch rebuilds by re-encoding
+    /// the kept vectors, not by re-embedding — see `build_index`.)
     pub fn is_fresh(
         &self,
         model_id: &str,
         dim: usize,
+        quant: Quantisation,
         source_mtime_ns: u64,
         source_len: u64,
         source_count: u64,
     ) -> bool {
         self.header.model_id == model_id
             && self.header.dim as usize == dim
+            && self.header.quant == quant
             && self.header.source_mtime_ns == source_mtime_ns
             && self.header.source_len == source_len
             && self.header.source_count == source_count
@@ -152,8 +315,22 @@ impl Sidecar {
             for (chunk_idx, vec) in chunks.iter().enumerate() {
                 put_uvarint(&mut out, id);
                 put_uvarint(&mut out, chunk_idx as u64);
-                for v in vec {
-                    out.extend_from_slice(&v.to_le_bytes());
+                match self.header.quant {
+                    Quantisation::Fp32 => {
+                        for v in vec {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    Quantisation::Fp16 => {
+                        for v in vec {
+                            out.extend_from_slice(&f32_to_f16_bits(*v).to_le_bytes());
+                        }
+                    }
+                    Quantisation::Int8 => {
+                        let (scale, codes) = quantise_int8(vec);
+                        out.extend_from_slice(&scale.to_le_bytes());
+                        out.extend_from_slice(&codes.iter().map(|c| *c as u8).collect::<Vec<u8>>());
+                    }
                 }
             }
         }
@@ -174,14 +351,42 @@ impl Sidecar {
             let chunk = get_uvarint(bytes, &mut off)
                 .ok_or_else(|| "truncated sidecar entry (chunk)".to_string())?
                 as usize;
-            let raw = get_bytes(bytes, &mut off, dim * 4)
-                .ok_or_else(|| "truncated sidecar entry (vector)".to_string())?;
-            let mut vec = Vec::with_capacity(dim);
-            for i in 0..dim {
-                vec.push(f32::from_le_bytes(
-                    raw[i * 4..i * 4 + 4].try_into().unwrap(),
-                ));
-            }
+            let vec = match header.quant {
+                Quantisation::Fp32 => {
+                    let raw = get_bytes(bytes, &mut off, dim * 4)
+                        .ok_or_else(|| "truncated sidecar entry (vector)".to_string())?;
+                    let mut vec = Vec::with_capacity(dim);
+                    for i in 0..dim {
+                        vec.push(f32::from_le_bytes(
+                            raw[i * 4..i * 4 + 4].try_into().unwrap(),
+                        ));
+                    }
+                    vec
+                }
+                Quantisation::Fp16 => {
+                    let raw = get_bytes(bytes, &mut off, dim * 2)
+                        .ok_or_else(|| "truncated sidecar entry (vector)".to_string())?;
+                    let mut vec = Vec::with_capacity(dim);
+                    for i in 0..dim {
+                        vec.push(f16_bits_to_f32(u16::from_le_bytes(
+                            raw[i * 2..i * 2 + 2].try_into().unwrap(),
+                        )));
+                    }
+                    vec
+                }
+                Quantisation::Int8 => {
+                    let scale_bytes = get_bytes(bytes, &mut off, 4)
+                        .ok_or_else(|| "truncated sidecar entry (scale)".to_string())?;
+                    let scale = f32::from_le_bytes(scale_bytes.try_into().unwrap());
+                    if !scale.is_finite() || scale < 0.0 {
+                        return Err("bad sidecar entry (int8 scale)".to_string());
+                    }
+                    let raw = get_bytes(bytes, &mut off, dim)
+                        .ok_or_else(|| "truncated sidecar entry (vector)".to_string())?;
+                    let codes: Vec<i8> = raw.iter().map(|b| *b as i8).collect();
+                    dequantise_int8(scale, &codes)
+                }
+            };
             let chunks = vectors.entry(id).or_default();
             // Entries are written sorted by (id, chunk); a chunk index
             // that is not the next one means the file is not ours.
@@ -277,10 +482,12 @@ pub struct IndexReport {
 
 /// Build (or incrementally update) the sidecar for a `.larp` file.
 ///
-/// - Fresh sidecar (header matches embedder + file state): nothing is
-///   embedded, the existing sidecar is returned.
+/// - Fresh sidecar (header matches embedder + file state + quantisation):
+///   nothing is embedded, the existing sidecar is returned.
 /// - Same model, changed file: vectors for surviving record ids are
-///   kept; only missing ids are embedded.
+///   kept; only missing ids are embedded. A quantisation change alone
+///   re-encodes the kept vectors at the new quantisation — no
+///   re-embedding, since the in-memory vectors are always f32.
 /// - Model change, corrupt sidecar, or `force`: full rebuild.
 ///
 /// The record list is snapshotted under the `.larp` advisory lock, then
@@ -292,6 +499,7 @@ pub fn build_index(
     larp_path: &Path,
     embedder: &dyn Embedder,
     force: bool,
+    quant: Quantisation,
 ) -> Result<IndexReport, String> {
     let dim = embedder.dim();
     if dim == 0 || dim > u16::MAX as usize {
@@ -309,6 +517,7 @@ pub fn build_index(
         let count = records.len() as u64;
         let header = SidecarHeader {
             dim: dim as u16,
+            quant,
             model_id: embedder.model_id().to_string(),
             source_mtime_ns: mtime_ns,
             source_len: len,
@@ -320,7 +529,7 @@ pub fn build_index(
             // "unparseable", and the fresh check below treats None the
             // same way).
             if let Some(existing) = read_sidecar(&vec_path).ok().flatten() {
-                if existing.is_fresh(embedder.model_id(), dim, mtime_ns, len, count) {
+                if existing.is_fresh(embedder.model_id(), dim, quant, mtime_ns, len, count) {
                     let total_chunks: usize = existing.vectors.values().map(|c| c.len()).sum();
                     return Ok(IndexReport {
                         indexed: 0,
@@ -383,6 +592,7 @@ pub fn build_index(
     };
     let header = SidecarHeader {
         dim: dim as u16,
+        quant,
         model_id: embedder.model_id().to_string(),
         source_mtime_ns: mtime_ns,
         source_len: len,
@@ -480,7 +690,7 @@ mod tests {
         append_record(&f, rec("short")).unwrap();
         append_record(&f, rec("this is a much longer record text")).unwrap();
         let embedder = StubEmbedder::new(4, 10);
-        let report = build_index(&f, &embedder, false).unwrap();
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert_eq!(report.total_records, 2);
         assert!(report.rebuilt);
         let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
@@ -499,12 +709,13 @@ mod tests {
         let f = tmpfile("stale");
         append_record(&f, rec("one")).unwrap();
         let embedder = StubEmbedder::new(4, 10);
-        build_index(&f, &embedder, false).unwrap();
+        build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
         let h = &sidecar.header;
         assert!(sidecar.is_fresh(
             "test/stub-embedder",
             4,
+            Quantisation::Fp16,
             h.source_mtime_ns,
             h.source_len,
             h.source_count
@@ -512,6 +723,7 @@ mod tests {
         assert!(!sidecar.is_fresh(
             "other/model",
             4,
+            Quantisation::Fp16,
             h.source_mtime_ns,
             h.source_len,
             h.source_count
@@ -519,6 +731,7 @@ mod tests {
         assert!(!sidecar.is_fresh(
             "test/stub-embedder",
             8,
+            Quantisation::Fp16,
             h.source_mtime_ns,
             h.source_len,
             h.source_count
@@ -526,6 +739,7 @@ mod tests {
         assert!(!sidecar.is_fresh(
             "test/stub-embedder",
             4,
+            Quantisation::Fp16,
             h.source_mtime_ns + 1,
             h.source_len,
             h.source_count
@@ -533,6 +747,7 @@ mod tests {
         assert!(!sidecar.is_fresh(
             "test/stub-embedder",
             4,
+            Quantisation::Fp16,
             h.source_mtime_ns,
             h.source_len + 1,
             h.source_count
@@ -540,6 +755,7 @@ mod tests {
         assert!(!sidecar.is_fresh(
             "test/stub-embedder",
             4,
+            Quantisation::Fp16,
             h.source_mtime_ns,
             h.source_len,
             h.source_count + 1
@@ -554,23 +770,23 @@ mod tests {
         append_record(&f, rec("first")).unwrap();
         append_record(&f, rec("second")).unwrap();
         let embedder = StubEmbedder::new(4, 10);
-        build_index(&f, &embedder, false).unwrap();
+        build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert_eq!(embedder.calls.get(), 2);
         // Fresh: second build embeds nothing.
-        let report = build_index(&f, &embedder, false).unwrap();
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert_eq!(report.indexed, 0);
         assert!(!report.rebuilt);
         assert_eq!(embedder.calls.get(), 2);
         // One append: only the new record is embedded.
         append_record(&f, rec("third")).unwrap();
-        let report = build_index(&f, &embedder, false).unwrap();
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
         assert_eq!(report.indexed, 1);
         assert!(!report.rebuilt);
         assert_eq!(embedder.calls.get(), 3);
         let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
         assert_eq!(sidecar.vectors.len(), 3);
         // Force: full rebuild embeds everything again.
-        let report = build_index(&f, &embedder, true).unwrap();
+        let report = build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
         assert!(report.rebuilt);
         assert_eq!(report.indexed, 3);
         assert_eq!(embedder.calls.get(), 6);
@@ -589,6 +805,7 @@ mod tests {
         // Valid header, truncated entry.
         let mut header = SidecarHeader {
             dim: 2,
+            quant: Quantisation::Fp16,
             model_id: "m".to_string(),
             source_mtime_ns: 0,
             source_len: 0,
@@ -600,6 +817,177 @@ mod tests {
         assert!(read_sidecar(&vec_path).is_err());
         let _ = std::fs::remove_file(&vec_path);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn fp16_conversion_round_trips_exact_and_approximate_values() {
+        // #33: values exactly representable in fp16 survive bit-exact.
+        for v in [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.0,
+            65504.0,
+            2f32.powi(-14), // smallest normal fp16
+            2f32.powi(-24), // smallest subnormal fp16
+        ] {
+            assert_eq!(f16_bits_to_f32(f32_to_f16_bits(v)), v, "exact for {v}");
+        }
+        // The sign of zero survives.
+        assert_ne!(f32_to_f16_bits(-0.0f32) & 0x8000, 0);
+        assert_eq!(f32_to_f16_bits(0.0f32) & 0x8000, 0);
+        // Round-to-nearest-even on ties: 1 + 2^-11 is exactly halfway
+        // between 1.0 (even mantissa 0) and the next fp16 (mantissa 1).
+        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(1.0 + 2f32.powi(-11))), 1.0);
+        // 1 + 3*2^-11 is halfway between mantissa 1 (odd) and 2 (even).
+        assert_eq!(
+            f16_bits_to_f32(f32_to_f16_bits(1.0 + 3.0 * 2f32.powi(-11))),
+            1.0 + 2f32.powi(-9)
+        );
+        // Approximate values stay within one fp16 step (2^-11 relative).
+        for v in [0.1f32, 1.0 / 3.0, 123.456, -0.333] {
+            let back = f16_bits_to_f32(f32_to_f16_bits(v));
+            assert!((back - v).abs() <= v.abs() * 0.001, "{v} -> {back}");
+        }
+        // Inf, NaN, overflow, underflow.
+        assert_eq!(
+            f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)),
+            f32::INFINITY
+        );
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(1e10)), f32::INFINITY);
+        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(1e-10)), 0.0);
+    }
+
+    #[test]
+    fn int8_quantisation_round_trips_within_expected_error() {
+        // #34: per-vector scale max_abs/127, error at most half a step.
+        let v: Vec<f32> = vec![0.0, 0.5, -0.5, 1.0, -1.0, 0.123, -0.987];
+        let (scale, codes) = quantise_int8(&v);
+        assert!((scale - 1.0 / 127.0).abs() < 1e-9);
+        // 0.5 is a rounding tie (63.5 steps); either neighbour is correct.
+        assert_eq!(codes[0], 0);
+        assert!(codes[1] == 63 || codes[1] == 64);
+        assert!(codes[2] == -63 || codes[2] == -64);
+        assert_eq!(codes[3], 127);
+        assert_eq!(codes[4], -127);
+        assert_eq!(codes[5], 16);
+        assert_eq!(codes[6], -125);
+        let back = dequantise_int8(scale, &codes);
+        for (a, b) in v.iter().zip(back.iter()) {
+            assert!((a - b).abs() <= scale, "{a} -> {b}");
+        }
+        // All-zero vector: scale 0, all-zero codes, decodes to zeros.
+        let (scale, codes) = quantise_int8(&[0.0; 4]);
+        assert_eq!(scale, 0.0);
+        assert_eq!(codes, vec![0i8; 4]);
+        assert_eq!(dequantise_int8(scale, &codes), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn quantisation_changes_sidecar_size_fp16_half_int8_quarter() {
+        // #33/#34: two 1-chunk vectors of dim 384 — fp32 ~3.1KB,
+        // fp16 ~1.6KB, int8 ~0.8KB. The stub vectors are all 1.0, so
+        // they also survive both quantisations exactly.
+        let f = tmpfile("quant-sizes");
+        append_record(
+            &f,
+            rec("the user prefers rust for backend work and python for data scripts"),
+        )
+        .unwrap();
+        append_record(
+            &f,
+            rec("meeting notes discussed quarterly planning and the invoice template"),
+        )
+        .unwrap();
+        let embedder = StubEmbedder::new(384, 1000);
+        let fp32 = build_index(&f, &embedder, true, Quantisation::Fp32).unwrap();
+        let fp16 = build_index(&f, &embedder, true, Quantisation::Fp16).unwrap();
+        let int8 = build_index(&f, &embedder, true, Quantisation::Int8).unwrap();
+        assert!(
+            fp16.sidecar_bytes * 5 < fp32.sidecar_bytes * 3,
+            "fp16 {} vs fp32 {}",
+            fp16.sidecar_bytes,
+            fp32.sidecar_bytes
+        );
+        assert!(
+            int8.sidecar_bytes * 5 < fp16.sidecar_bytes * 3,
+            "int8 {} vs fp16 {}",
+            int8.sidecar_bytes,
+            fp16.sidecar_bytes
+        );
+        let sc = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        assert_eq!(sc.header.quant, Quantisation::Int8);
+        assert_eq!(sc.vectors_for(1)[0], vec![1.0; 384]);
+        assert_eq!(sc.vectors_for(2)[0], vec![1.0; 384]);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(sidecar_path(&f));
+    }
+
+    #[test]
+    fn quantisation_change_reencodes_without_reembedding() {
+        // #34: a quantisation change is stale (not fresh), but the
+        // kept f32 vectors are re-encoded, not re-embedded.
+        let f = tmpfile("quant-change");
+        append_record(&f, rec("first")).unwrap();
+        let embedder = StubEmbedder::new(4, 10);
+        build_index(&f, &embedder, false, Quantisation::Fp32).unwrap();
+        assert_eq!(embedder.calls.get(), 1);
+        let report = build_index(&f, &embedder, false, Quantisation::Int8).unwrap();
+        assert!(!report.rebuilt);
+        assert_eq!(report.indexed, 0);
+        assert_eq!(embedder.calls.get(), 1);
+        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        assert_eq!(sidecar.header.quant, Quantisation::Int8);
+        // And now it IS fresh at int8.
+        let report = build_index(&f, &embedder, false, Quantisation::Int8).unwrap();
+        assert_eq!(report.indexed, 0);
+        assert!(!report.rebuilt);
+        assert_eq!(embedder.calls.get(), 1);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(sidecar_path(&f));
+    }
+
+    #[test]
+    fn v1_sidecar_is_stale_and_rebuilt() {
+        // #33: a v1 sidecar (fp32 only, no quantisation byte) fails the
+        // version check and is rebuilt automatically — the existing
+        // stale-sidecar path, no migration.
+        let f = tmpfile("v1-stale");
+        append_record(&f, rec("one")).unwrap();
+        append_record(&f, rec("two")).unwrap();
+        // Hand-build a v1 sidecar: LARV + version 1 + dim + model +
+        // stat + fp32 entries.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"LARV");
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        put_uvarint(&mut bytes, 18);
+        bytes.extend_from_slice(b"test/stub-embedder");
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        for id in [1u64, 2] {
+            put_uvarint(&mut bytes, id);
+            put_uvarint(&mut bytes, 0);
+            for _ in 0..4 {
+                bytes.extend_from_slice(&9.0f32.to_le_bytes());
+            }
+        }
+        std::fs::write(sidecar_path(&f), &bytes).unwrap();
+        assert!(read_sidecar(&sidecar_path(&f)).is_err());
+        let embedder = StubEmbedder::new(4, 10);
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
+        assert!(report.rebuilt);
+        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        assert_eq!(sidecar.header.quant, Quantisation::Fp16);
+        assert_eq!(sidecar.vectors_for(1)[0], vec![1.0; 4]);
+        assert_eq!(sidecar.vectors_for(2)[0], vec![1.0; 4]);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(sidecar_path(&f));
     }
 
     #[test]

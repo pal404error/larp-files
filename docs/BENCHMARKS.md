@@ -85,6 +85,16 @@ vector-only (best chunk per record), hybrid (RRF 0.50/0.35/0.15, k=60).
 | BM25 | 5/9 | 6/9 | 6/9 |
 | vector | 7/9 | 9/9 | 9/9 |
 | hybrid | 7/9 | 8/9 | 8/9 |
+| vector (fp16 sidecar) | 7/9 | 9/9 | 9/9 |
+| vector (int8 sidecar) | 7/9 | 9/9 | 9/9 |
+| hybrid (fp16 sidecar) | 7/9 | 8/9 | 8/9 |
+| hybrid (int8 sidecar) | 7/9 | 8/9 | 8/9 |
+
+Sidecar quantisation (#33/#34, `LARP_BENCH_QUANT=fp32|fp16|int8` on the
+bench example): the numbers are identical at all three quantisations —
+neither fp16 nor int8 regresses the bench. Sidecar bytes on this corpus
+(20 chunk vectors, dim 384): fp32 30812, fp16 15452 (50.1%), int8 7852
+(25.5% of fp32).
 
 Honest reading: the vector leg wins the paraphrases outright (3/3 at
 hit@1 where BM25 gets 0/3) and has the best any-hit@5 (9/9). Hybrid
@@ -108,9 +118,15 @@ Python prototype's corpora too (synthetic: vector R@10 0.840 vs hybrid
    UPDATE: a static shared dictionary was measured and REJECTED — it cut
    bench-like text to 59.5% of plain size but gave 100.7% (no gain) on
    held-out vocabulary, i.e. it would flatter the benchmark without
-   helping real diverse memories. A per-file dictionary trained on that
-   file's own records remains a possible future direction; it needs a
-   format version bump and a cold-start story for small files.
+   helping real diverse memories. DONE in section D (#31), differently:
+   a per-file dictionary trained on that file's own records, stored as a
+   `<file>.dict` sidecar — no format version bump, no header change. The
+   dictionary is 512 bytes by design: a 1 KiB+ dict wins bigger on the
+   file's own text (~19% of plain) but loses on held-out text (~117%),
+   while the 512-byte dict wins on both (59.0% same-vocabulary, 89.1%
+   held-out, file-level). The cold-start story: training refuses files
+   under 8 KiB of record text, and files without a dictionary work
+   exactly as before.
 2. **Block-compressed segments** (compress batches of records together) to
    exploit cross-record repetition.
 3. **Faster appends**: DONE in v3 — appends scan frame headers only

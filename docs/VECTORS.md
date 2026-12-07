@@ -10,11 +10,12 @@ For a memory file `memory.larp`, the sidecar is `memory.larp.vec`.
 
 ### Layout
 
-```
+```text
 header:
   magic            4 bytes  "LARV"
-  version          u16 LE   (= 1)
+  version          u16 LE   (= 2)
   dim              u16 LE   (384 for all-MiniLM-L6-v2)
+  quantisation     u8       0 = fp32, 1 = fp16 (default), 2 = int8
   model-id length  uvarint
   model-id         UTF-8 bytes, e.g. "Xenova/all-MiniLM-L6-v2"
   source mtime     u64 LE   nanoseconds since the Unix epoch
@@ -24,8 +25,28 @@ header:
 entries (sorted by record id, then chunk index):
   record id        uvarint
   chunk index      uvarint
-  vector           dim x f32 LE
+  vector           dim x component, per quantisation (below)
 ```
+
+Vector storage by quantisation (v2, #33/#34):
+
+- **fp32 (0):** `dim` x f32 LE — the v1 layout, kept for exactness.
+- **fp16 (1, default):** `dim` x u16 LE IEEE 754 binary16 bits.
+  Conversion is hand-written round-to-nearest-even (the `half` crate is
+  not a dependency). Halves the sidecar vs fp32.
+- **int8 (2, opt-in):** one f32 LE scale (`max_abs / 127`) per vector,
+  then `dim` x i8 codes. A quarter of fp32.
+
+The in-memory representation is always f32; quantisation applies only
+at encode/decode time. A v1 sidecar (fp32 only, no quantisation byte)
+fails the version check and is rebuilt automatically through the
+stale-sidecar path — no migration.
+
+Measured on the 9-query bench corpus (20 chunk vectors, dim 384):
+fp32 30812B, fp16 15452B (50.1%), int8 7852B (25.5% of fp32). The bench
+itself does not move: vector hit@1 7/9, any-hit@5 9/9; hybrid hit@1 7/9,
+any-hit@5 8/9 — identical at fp32, fp16 and int8 (see
+`docs/BENCHMARKS.md`).
 
 There is no CRC: the sidecar is a cache, not the source of truth. A sidecar
 that fails to parse, or whose header disagrees with the `.larp` file, is
@@ -37,12 +58,16 @@ A sidecar is fresh only when **all** of these match the current `.larp`
 file and the runtime embedder:
 
 - model-id and dim match the embedder
+- quantisation matches the requested one (`larp index --quant`, default
+  fp16; auto-index uses the same default)
 - source mtime, source byte-length, and source record count match the
   `.larp` file
 
 Any mismatch means stale. `larp index` without `--force` does an
 incremental update when the model matches: it keeps vectors for record ids
-that still exist and embeds only the missing ones. A model change, a
+that still exist and embeds only the missing ones. A quantisation change
+alone re-encodes the kept vectors at the new quantisation — no
+re-embedding, since the in-memory vectors are always f32. A model change, a
 corrupt sidecar, or `--force` triggers a full rebuild. The sidecar is
 written atomically (temp file + fsync + rename), reusing the same
 `write_bytes_atomic` helper as the `.larp` writer.

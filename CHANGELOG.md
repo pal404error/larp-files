@@ -249,6 +249,103 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   surviving with identical text/ids, backup verified to hold the 7
   removed records. `larp gc` (#77) will call the same function later;
   until then this is the compaction entry point.
+- **Per-file shared dictionary (#31):** `larp dict` trains a zstd
+  dictionary from the file's own records and stores it as a
+  `<file>.dict` sidecar — no `.larp` format change. New records are
+  compressed with it; files without a dictionary work exactly as
+  before. The dictionary is 512 bytes by design: measured, a 512-byte
+  dict wins on BOTH the file's own vocabulary (50 new same-distribution
+  records grow the file by 5183B vs 8786B plain, 59.0%) and clearly
+  different vocabularies (6538B vs 7341B plain, 89.1% — cooking /
+  gardening / sailing text; payload-level 87.5%, and 90.7% on a second
+  medical/legal held-out set). A 1 KiB+ dict wins bigger on the file's
+  own text (~19% of plain) but LOSES on held-out text (~117%), so it
+  was rejected — the v1.2 static dictionary failed the same way
+  (59.5% bench-like, 100.7% held-out). Retraining over an existing
+  dictionary needs `--force`: it rewrites the whole file so every frame
+  matches the new dictionary, with save-first backups of the old
+  `.larp` (`<file>.pre-dict-<ts>`) and old `.dict`
+  (`<file>.dict-backup-<ts>`), and the rewrite is verified by re-reading
+  before success is reported. The `.dict` is load-bearing, unlike the
+  rebuildable `.vec` — a frame compressed with a dictionary needs that
+  dictionary to decode, so keep it next to the `.larp` file; a missing
+  or unparsable sidecar degrades to "no dict" for frames that were not
+  compressed with one. Training refuses files under 8 KiB of record
+  text.
+- **Per-type compression levels (#32):** episodes are written at zstd
+  level 19, facts / preferences / corrections stay at level 3. No
+  format change — the zstd frame header carries the level, so the
+  reader never needs it stored, and old level-3 files read unchanged.
+  Measured on natural-prose episode text (885B): level 19 is 498B vs
+  517B at level 3 (96.3%); the whole file is 543B vs 563B. Decompression
+  time is level-independent (50 full-file reads: 4.9 ms episode file vs
+  6.0 ms fact file — the smaller file reads faster; the per-decode cost
+  is noise). "Cold" is the episode type here; age-based coldness would
+  need extra tracking.
+- **fp16 sidecar (#33):** `.vec` embeddings are stored as fp16 by
+  default, halving the sidecar. The sidecar version bumps v1 → v2 with
+  a quantisation byte in the header; a v1 sidecar fails the version
+  check and is rebuilt automatically through the existing stale-sidecar
+  path. Conversion is hand-written f32↔f16 bit manipulation
+  (round-to-nearest-even, inf/NaN handled) — the `half` crate is not in
+  the dependency tree and this batch adds no crates. Measured on the
+  9-query bench corpus (20 chunk vectors, dim 384): fp32 30812B →
+  fp16 15452B (50.1%). Bench numbers are unchanged: vector hit@1 7/9,
+  any-hit@5 9/9; hybrid hit@1 7/9, any-hit@5 8/9 — identical at fp32,
+  fp16 and int8.
+- **int8 sidecar (#34):** opt-in quantised embeddings, 4× smaller than
+  fp32: per-vector scale (`max_abs / 127`) plus i8 values, one f32
+  scale per vector, selected by the quantisation field in the v2 header
+  (0 = fp32, 1 = fp16, 2 = int8) rather than a third version bump.
+  `larp index --quant fp16|int8|fp32` (default fp16); auto-index uses
+  the same default. A quantisation change alone re-encodes the kept
+  f32 vectors without re-embedding. Measured on the bench corpus:
+  int8 7852B (25.5% of fp32, 50.8% of fp16); over the CLI on two real
+  records: fp16 1597B vs int8 837B. The 9-query bench does NOT regress
+  at int8 — vector 7/9 hit@1, 9/9 any-hit@5; hybrid 7/9, 8/9, identical
+  to fp32/fp16 — so int8 stays opt-in by design (fp16 is the default),
+  not because it measured worse.
+- **Don't store the question (#38):** `normalise_text` strips a leading
+  question portion when the split is unambiguous, in the same append
+  path as #35 so CLI and MCP both get it: an explicit `Q:` /
+  `Question:` first line with the answer after an `A:` / `Answer:`
+  marker or a blank line, or a first paragraph that is entirely a
+  single question (ends with `?`, no `.` / `!` / other `?` before it)
+  followed by the answer. A memory that IS only a question is stored
+  as-is; ordinary text with a `?` mid-text is untouched.
+- **zstd long mode (#39): NOT MET.** The `zstd` 0.14 crate does expose
+  long-distance matching (`Compressor::set_parameter(EnableLongDistanceMatching)`),
+  but measured in one-shot compression it loses everywhere: 2.7 MB
+  log-like corpus 2255B vs 1970B plain (114.5%), 8 MB far-apart corpus
+  102.8%, 16 MB far-apart corpus 105.8% — the window already spans the
+  input, so long mode only adds overhead. Nothing is enabled; the
+  measurement is pinned by a test so a future zstd change that flips it
+  is noticed. Observation, not shipped: raising the window log to 27
+  alone (no long mode) wins 95.9% on the 16 MB corpus — a possible
+  follow-up for payloads over 8 MB, not implemented here.
+- **Intern tags (#36): PARTIAL — needs format v4, deferred to the v2.0
+  batch.** Tags are stored as strings in every record payload, so
+  referencing them by id would change the payload. Design for v2.0: a
+  header tag table plus a per-record tag-id list (see #85's tag bitmap
+  for the same idea). Nothing changed; no format bump.
+- **Delta encoding for corrections (#37): PARTIAL — deferred to the
+  v2.0 batch.** Evaluated alternative: store a diff in the correction's
+  text field with `larp.delta=<base-id>` in meta and reconstruct the
+  full text in `read_file`, so every consumer still sees the full text.
+  Rejected for this batch: it breaks the "text is the record" invariant
+  the rest of the code relies on (dedup, search, stats and the ledger
+  all read `record.text` directly), it needs a diff engine with no
+  crate available, and a rewrite (compaction, `larp gc`) would silently
+  expand deltas back to full copies unless it re-diffs — and if the
+  base record were ever compacted away, the delta would become
+  unreconstructable. The v2.0 format can carry the base id explicitly.
+- **Compress the marker text (#40): PARTIAL — needs multi-record
+  frames, deferred to the v2.0 batch.** Forget markers and merge
+  tombstones compress to almost nothing only if they share a frame
+  with real text; sharing a frame IS a format change, so nothing is
+  shared here. Waste quantified on the fixture: 6 forget markers cost
+  288B in their own frames vs 34B compressed together (54B of payload
+  text) — an 8.5× overhead on marker bytes, small in absolute terms.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.

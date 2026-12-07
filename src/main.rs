@@ -5,16 +5,18 @@
 mod mcp;
 
 use larp_memory::embed::{OnnxEmbedder, MODEL_ID};
-use larp_memory::sidecar::{build_index, file_stat, read_sidecar, sidecar_path, Embedder, Sidecar};
+use larp_memory::sidecar::{
+    build_index, file_stat, read_sidecar, sidecar_path, Embedder, Quantisation, Sidecar,
+};
 use larp_memory::{
     adaptive_budget, append_ledger_entry, append_record, apply_dedup, budget_preset, compact,
-    compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, display_tags,
-    display_text_mode, dump_markdown, export_jsonl, find_duplicate, forget_marker,
+    compact_merge_tombstones, create_file, dedup_dry_run_text, default_ttl, dict_path,
+    display_tags, display_text_mode, dump_markdown, export_jsonl, find_duplicate, forget_marker,
     hybrid_search_filtered, import_jsonl, live_records, now_unix, parse_markdown,
     picked_display_text, read_file, read_ledger, recall_with, receipt_line, repair_file,
-    search_filtered, stats_text, store_record, tokens_report, top_returned_ids, type_counts,
-    verify_file, visible_records, Filter, RecallLedgerEntry, RecallOptions, Record, RecordType,
-    RememberOutcome, TruncateMode, MMR_LAMBDA_DEFAULT,
+    search_filtered, stats_text, store_record, tokens_report, top_returned_ids, train_dict,
+    type_counts, verify_file, visible_records, Filter, RecallLedgerEntry, RecallOptions, Record,
+    RecordType, RememberOutcome, TruncateMode, MMR_LAMBDA_DEFAULT,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,7 +42,8 @@ fn usage() -> &'static str {
      \x20 init [--client <claude|cursor|codex|none>]\n\
      \x20 verify\n\
      \x20 repair\n\
-     \x20 index [--force]\n\
+     \x20 index [--force] [--quant fp32|fp16|int8]\n\
+     \x20 dict [--force]\n\
      \x20 mcp"
 }
 
@@ -195,6 +198,7 @@ fn load_semantic(file: &Path, record_count: usize, query: &str) -> Option<(Vec<f
         (Ok(Some(sc)), Ok((mtime_ns, len))) => !sc.is_fresh(
             embedder.model_id(),
             embedder.dim(),
+            Quantisation::default(),
             mtime_ns,
             len,
             record_count as u64,
@@ -208,7 +212,7 @@ fn load_semantic(file: &Path, record_count: usize, query: &str) -> Option<(Vec<f
         } else {
             eprintln!("no vector index yet — indexing {record_count} records…");
         }
-        if let Err(msg) = build_index(file, &embedder, false) {
+        if let Err(msg) = build_index(file, &embedder, false, Quantisation::default()) {
             eprintln!("indexing failed ({msg}); falling back to BM25");
             return None;
         }
@@ -897,8 +901,13 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             // point is producing vectors. A missing model (offline) is a
             // clear error, not a silent no-op.
             let force = has_flag(rest, "--force");
+            let quant = match flag_value(rest, "--quant") {
+                Some(v) => Quantisation::parse(&v)
+                    .ok_or_else(|| format!("invalid --quant: '{v}' (fp32|fp16|int8)"))?,
+                None => Quantisation::default(),
+            };
             let embedder = OnnxEmbedder::load_or_download()?;
-            let report = build_index(file, &embedder, force)?;
+            let report = build_index(file, &embedder, force, quant)?;
             if report.rebuilt {
                 println!(
                     "rebuilt index: {} records, {} chunks",
@@ -916,11 +925,32 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 );
             }
             println!("model: {MODEL_ID}");
+            println!("quantisation: {}", quant.name());
             println!(
                 "sidecar: {} ({} bytes)",
                 sidecar_path(file).display(),
                 report.sidecar_bytes
             );
+            Ok(())
+        }
+        "dict" => {
+            // Train a shared zstd dictionary from the file's own records
+            // (#31) and store it as `<file>.dict`. New records are
+            // compressed with it; `--force` retrains over an existing
+            // dictionary and rewrites the file with a save-first backup.
+            let force = has_flag(rest, "--force");
+            let report = train_dict(file, force)?;
+            println!(
+                "trained dictionary: {} bytes from {} records ({} sample bytes)",
+                report.dict_bytes, report.records, report.sample_bytes
+            );
+            if report.rewritten {
+                println!("rewrote the file so every frame matches the new dictionary");
+                if let Some(b) = &report.backup {
+                    println!("backup of the previous file: {}", b.display());
+                }
+            }
+            println!("dictionary: {}", dict_path(file).display());
             Ok(())
         }
         "mcp" => mcp::run(file),
