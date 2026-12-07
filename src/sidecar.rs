@@ -468,6 +468,10 @@ pub fn write_sidecar(path: &Path, sidecar: &Sidecar) -> Result<(), String> {
 pub struct IndexReport {
     /// Records embedded in this run (0 when already fresh).
     pub indexed: usize,
+    /// Records whose vectors were reused from the existing sidecar
+    /// (#66): `total_records - indexed` on an incremental build,
+    /// `total_records` when already fresh, 0 on a full rebuild.
+    pub reused: usize,
     /// Chunks written in this run.
     pub chunks: usize,
     /// Records in the `.larp` file.
@@ -533,6 +537,7 @@ pub fn build_index(
                     let total_chunks: usize = existing.vectors.values().map(|c| c.len()).sum();
                     return Ok(IndexReport {
                         indexed: 0,
+                        reused: records.len(),
                         chunks: 0,
                         total_records: records.len(),
                         total_chunks,
@@ -559,7 +564,12 @@ pub fn build_index(
                             indexed += 1;
                         }
                     }
-                    return finish_index(&vec_path, sidecar, &records, indexed, chunks, false);
+                    // #66: only the missing ids were embedded; the
+                    // rest were reused from the existing sidecar.
+                    let reused = records.len() - indexed;
+                    return finish_index(
+                        &vec_path, sidecar, &records, indexed, reused, chunks, false,
+                    );
                 }
             }
         }
@@ -578,7 +588,7 @@ pub fn build_index(
         // snapshot (the loop's next attempt). Otherwise write.
         let (mtime2, len2) = file_stat(larp_path)?;
         if mtime2 == mtime_ns && len2 == len {
-            return finish_index(&vec_path, sidecar, &records, indexed, chunks, true);
+            return finish_index(&vec_path, sidecar, &records, indexed, 0, chunks, true);
         }
     }
     // The file kept moving under us. One last snapshot + write: the
@@ -608,7 +618,7 @@ pub fn build_index(
         }
     }
     let indexed = records.len();
-    finish_index(&vec_path, sidecar, &records, indexed, chunks, true)
+    finish_index(&vec_path, sidecar, &records, indexed, 0, chunks, true)
 }
 
 fn finish_index(
@@ -616,6 +626,7 @@ fn finish_index(
     sidecar: Sidecar,
     records: &[Record],
     indexed: usize,
+    reused: usize,
     chunks: usize,
     rebuilt: bool,
 ) -> Result<IndexReport, String> {
@@ -624,6 +635,7 @@ fn finish_index(
     let sidecar_bytes = std::fs::metadata(vec_path).map(|m| m.len()).unwrap_or(0);
     Ok(IndexReport {
         indexed,
+        reused,
         chunks,
         total_records: records.len(),
         total_chunks,
@@ -790,6 +802,34 @@ mod tests {
         assert!(report.rebuilt);
         assert_eq!(report.indexed, 3);
         assert_eq!(embedder.calls.get(), 6);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(sidecar_path(&f));
+    }
+
+    #[test]
+    fn incremental_build_reports_new_vs_reused() {
+        // #66: the report surfaces the saving — new embeds vs vectors
+        // reused from the existing sidecar.
+        let f = tmpfile("reused-counts");
+        append_record(&f, rec("first")).unwrap();
+        append_record(&f, rec("second")).unwrap();
+        let embedder = StubEmbedder::new(4, 10);
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
+        assert!(report.rebuilt);
+        assert_eq!(report.indexed, 2);
+        assert_eq!(report.reused, 0);
+        // Fresh: nothing new, everything reused.
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
+        assert_eq!(report.indexed, 0);
+        assert_eq!(report.reused, 2);
+        // One append: 1 new, 2 reused, sidecar still whole.
+        append_record(&f, rec("third")).unwrap();
+        let report = build_index(&f, &embedder, false, Quantisation::Fp16).unwrap();
+        assert_eq!(report.indexed, 1);
+        assert_eq!(report.reused, 2);
+        assert_eq!(report.total_records, 3);
+        let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+        assert_eq!(sidecar.vectors.len(), 3);
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(sidecar_path(&f));
     }

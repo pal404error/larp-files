@@ -1193,13 +1193,15 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 );
             } else if report.indexed == 0 {
                 println!(
-                    "index is up to date: {} records, {} chunks",
-                    report.total_records, report.total_chunks
+                    "index is up to date: {} records, {} chunks (reused {})",
+                    report.total_records, report.total_chunks, report.reused
                 );
             } else {
+                // #66: surface the saving — new embeds vs vectors
+                // reused from the existing sidecar.
                 println!(
-                    "indexed {} new records ({} new chunks); {} records, {} chunks total",
-                    report.indexed, report.chunks, report.total_records, report.total_chunks
+                    "indexed {} new records ({} new chunks), reused {} records; {} records, {} chunks total",
+                    report.indexed, report.chunks, report.reused, report.total_records, report.total_chunks
                 );
             }
             println!("model: {MODEL_ID}");

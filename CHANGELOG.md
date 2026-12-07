@@ -486,6 +486,89 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
   that entry, not the batch). CLI parity: `larp remember-batch
   <path.json>|-` reads a JSON array from a file (primary) or stdin
   (`-`), same per-record outcomes on stdout.
+- **Caching & reuse, section G (#62–#70):** everything in this
+  section is a DELTA on caches that already existed (#61's recall
+  text cache, #19's ledger pinning, the in-memory record cache) —
+  nothing already cached was rebuilt, and two items are
+  verification-only (see below).
+- **Cache the ranking, not just the records (#62):** a ranking cache
+  keyed like the recall cache but WITHOUT the rendering flags
+  (`full`, `truncate`, and `max_record_chars` unless
+  `value_density` is on — the cap feeds value-density ranking, so
+  it is part of the key then). A hit re-renders from the cached
+  picked ids + scores + best chunks instead of re-running the
+  ranking, recomputing each record's rank-scaled cap from the
+  caller's cap. Same invalidation as #61 (cleared on
+  remember/forget, file stat in the key); the pin set the ranking
+  was computed with is part of the key, so a hot-pinned bundle
+  ranking can never leak into a plain recall.
+- **Query-vector cache (#63):** `VecCache` caches query embeddings
+  by exact query string (cap 32, clear-when-full). Embeddings
+  depend only on the query + model, so no invalidation on file
+  writes is needed and none happens — a write clears the sidecar,
+  not the embedder or this cache.
+- **Precomputed session-start bundle (#64):** one cached recall for
+  the STANDARD session-start query — the #51/#53 mode (types
+  preference+correction, 500-token budget, summary rendering) with
+  no explicit types/budget or any other flag — computed once per
+  file state, keyed on query + file stat, served marked `(bundle)`,
+  invalidated on write. A session-start recall with non-standard
+  settings computes normally. The bundle applies the hot set (#65)
+  as its pin set, which is what makes it more than a second copy
+  of the #61 text cache — and it is deliberately NOT also stored
+  in the #61 text cache, so a plain recall sharing its key cannot
+  inherit the bundle's hot pinning.
+- **Hot-record cache (#65):** the top 20 most-returned record ids
+  from the ledger (#19's `top_returned_ids`, top 5, is the honest
+  proxy for TRACE credit — larp has no TRACE credit), refreshed
+  from the ledger whenever a session bundle is computed, used as
+  the bundle's pin set (1.25x boost + the #19 early stop). Honest
+  baseline, stated in code: the server already holds ALL records
+  in memory after the first load, so "no file scan" was already
+  true after load — the delta is the PINNED SET driving the
+  bundle ordering, not a second copy of the records.
+- **Index once, recall many (#66):** `build_index` was verified
+  ALREADY incremental (only ids missing from the existing sidecar
+  are embedded; a quantisation change re-encodes kept vectors
+  without re-embedding) — the delta is surfacing the saving:
+  `IndexReport` gains `reused`, and `larp index` now reports
+  `indexed N new records (M new chunks), reused K records`
+  (and `reused K` on the up-to-date line). Measured on the
+  fixture: index 2, append 1, index again → 1 new / 2 reused,
+  sidecar still holding all 3 vectors.
+- **One sidecar across clients (#67): DONE-by-verification.** No
+  code change: `sidecar_path` is purely a function of the file
+  path, and `larp init --client claude|cursor|codex` writes the
+  SAME absolute file path for every client — so three clients
+  share one `.vec`, not three. Pinned by
+  `init_clients_share_one_file_and_one_sidecar` (all three configs
+  reference the identical path; the sidecar path is identical)
+  and a note in the skill doc.
+- **ETag for MCP recall (#68):** every MCP recall receipt now
+  carries `, etag: <hex>` — a stable FNV-1a hash of the recall
+  key (query + budget + filters + rendering flags + file stat).
+  Pass it back as the `etag` argument and the server replies
+  `unchanged (etag <hex>)` instead of the recall text (no record
+  text at all); after a write, or for a different query, the
+  etag changes and fresh results come back. Dry runs skip the
+  etag short-circuit (a probe wants the text) but still carry
+  the etag, so the caller can use it next time. CLI receipts are
+  unchanged (no etag there).
+- **Cache `stats` for 60s (#69):** MCP-server only (CLI `stats`
+  is a one-shot process): the stats text is cached with a
+  60-second TTL, keyed by file stat — a file change recomputes
+  immediately, so staleness only applies when nothing changed.
+  The cache takes an injectable TTL/clock, tested with 0s
+  (always expired) and 60s TTLs.
+- **Prefetch the next page (#70):** when a `list` page is served,
+  the NEXT page is computed and stored too (keyed by file stat +
+  limit + cursor), so the follow-up call is a hit, marked with a
+  `(cached)` first line. The record cache already held all
+  records in memory, so paging never re-read the file even
+  before this — the prefetch is the delta: the next page's
+  filtering/sorting/rendering is done, not just the load. The
+  marker is a first line (not a suffix) so the page still ends
+  with its `next cursor:` line.
 
 ### Planned
 - **Block-compressed segments:** Optional segment chunking to exploit cross-record redundancy while maintaining fast single-record seek.

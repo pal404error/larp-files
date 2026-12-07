@@ -929,3 +929,298 @@ fn counts_only_paths_never_print_record_text() {
     let _ = std::fs::remove_file(&f);
     let _ = std::fs::remove_file(ledger_file(&f));
 }
+
+// --- Section G: caching & reuse (#62, #64, #65, #68, #69, #70) ---
+
+/// Record ids in a recall's output lines, in order.
+fn recall_ids(o: &str) -> Vec<u64> {
+    o.lines()
+        .filter_map(|l| {
+            l.strip_prefix('#')
+                .and_then(|s| s.split(' ').next())
+                .and_then(|s| s.parse().ok())
+        })
+        .collect()
+}
+
+/// The etag on a recall's receipt line (`tokens used: X / Y, N
+/// records, etag: <hex>`), or empty when there is none.
+fn etag_of(o: &str) -> String {
+    o.lines()
+        .find(|l| l.contains("etag: "))
+        .and_then(|l| l.split("etag: ").nth(1))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn mcp_ranking_cache_reuses_ranking_across_renderings() {
+    // #62: the same query with full=true then full=false must
+    // return identical picked ids in identical order — the ranking
+    // was reused — and the second call must NOT be a #61 text-cache
+    // hit (the rendering differs, so the text cache cannot hit).
+    let f = tmpfile("ranking-cache");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust ownership borrow checker", 0.9),
+    )
+    .unwrap();
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust cargo workspace modules", 0.9),
+    )
+    .unwrap();
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"recall","arguments":{"query":"rust","full":true}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust"}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(!out[0].contains("(cached)"), "{}", out[0]);
+    assert!(
+        !out[1].contains("(cached)"),
+        "second recall must be a ranking-cache hit, not a text-cache hit: {}",
+        out[1]
+    );
+    assert_eq!(
+        recall_ids(&out[0]),
+        recall_ids(&out[1]),
+        "picked ids must match across renderings:\n{}\n{}",
+        out[0],
+        out[1]
+    );
+    assert!(!etag_of(&out[1]).is_empty(), "{}", out[1]);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn mcp_session_bundle_reused_and_recomputed_after_write() {
+    // #64: two standard session-start recalls return identical
+    // output, the second served from the bundle (marked `(bundle)`);
+    // after a remember the next one recomputes and the new
+    // preference appears, unmarked.
+    let f = tmpfile("bundle");
+    append_record(
+        &f,
+        rec(RecordType::Preference, "prefers rust for backend work", 0.9),
+    )
+    .unwrap();
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"recall","arguments":{"query":"","session_start":true}}"#,
+            r#"{"name":"recall","arguments":{"query":"","session_start":true}}"#,
+            r#"{"name":"remember","arguments":{"text":"prefers python for data scripts","type":"preference","salience":0.9}}"#,
+            r#"{"name":"recall","arguments":{"query":"","session_start":true}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert!(out[0].contains("prefers rust"), "{}", out[0]);
+    assert!(
+        !out[0].contains("(bundle)"),
+        "first bundle computation is not a serve: {}",
+        out[0]
+    );
+    assert_eq!(
+        out[1],
+        format!("{} (bundle)", out[0]),
+        "second session-start recall must be the bundle, byte-identical plus the marker"
+    );
+    assert!(out[2].contains("stored #"), "{}", out[2]);
+    assert!(out[3].contains("prefers python"), "{}", out[3]);
+    assert!(out[3].contains("prefers rust"), "{}", out[3]);
+    assert!(
+        !out[3].contains("(bundle)"),
+        "after a remember the bundle recomputes: {}",
+        out[3]
+    );
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn mcp_hot_set_pins_most_returned_in_session_bundle() {
+    // #65: after three recalls returning record #1 (each a distinct
+    // query, so #61 does not swallow them), the session-start
+    // bundle serves #1 first even though #2 has higher salience —
+    // the hot set (top 20 most-returned) drives the ordering.
+    let f = tmpfile("hotset");
+    append_record(
+        &f,
+        rec(RecordType::Preference, "prefers rust for backend work", 0.9),
+    )
+    .unwrap();
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"recall","arguments":{"query":"rust backend"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust server"}}"#,
+            r#"{"name":"recall","arguments":{"query":"rust code"}}"#,
+            r#"{"name":"remember","arguments":{"text":"prefers tea in the morning","type":"preference","salience":1.0}}"#,
+            r#"{"name":"recall","arguments":{"query":"","session_start":true}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 5, "{out:?}");
+    for (i, o) in out.iter().enumerate().take(3) {
+        assert_eq!(
+            recall_ids(o),
+            vec![1],
+            "recall {i} must return only #1: {o}"
+        );
+    }
+    assert!(out[3].contains("stored #2"), "{}", out[3]);
+    assert_eq!(
+        recall_ids(&out[4]),
+        vec![1, 2],
+        "hot record #1 must come first despite lower salience (0.9 vs 1.0): {}",
+        out[4]
+    );
+    assert!(
+        !out[4].contains("(bundle)"),
+        "this is the bundle's first computation: {}",
+        out[4]
+    );
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn mcp_etag_returns_unchanged_then_fresh_after_write() {
+    // #68: recall -> note the etag -> recall with that etag ->
+    // `unchanged` and NO record text; a different query's etag
+    // does not match; after a remember the same etag returns
+    // fresh results. Each phase runs its own server process: the
+    // etag depends only on the recall key + file stat, so it is
+    // stable across processes.
+    let f = tmpfile("etag");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust ownership borrow checker", 0.9),
+    )
+    .unwrap();
+    let out = mcp(&f, &[r#"{"name":"recall","arguments":{"query":"rust"}}"#]);
+    assert_eq!(out.len(), 1, "{out:?}");
+    let etag = etag_of(&out[0]);
+    assert_eq!(etag.len(), 16, "{}", out[0]);
+    let same = format!(r#"{{"name":"recall","arguments":{{"query":"rust","etag":"{etag}"}}}}"#);
+    let out = mcp(&f, &[&same]);
+    assert_eq!(
+        out[0],
+        format!("unchanged (etag {etag})"),
+        "matching etag must return unchanged with no record text: {}",
+        out[0]
+    );
+    assert!(
+        !out[0].contains("rust ownership"),
+        "unchanged reply must carry no record text: {}",
+        out[0]
+    );
+    // A different query's etag does not match.
+    let other = format!(r#"{{"name":"recall","arguments":{{"query":"python","etag":"{etag}"}}}}"#);
+    let out = mcp(&f, &[&other]);
+    assert!(
+        !out[0].starts_with("unchanged"),
+        "another query's etag must not match: {}",
+        out[0]
+    );
+    // After a remember the same etag returns fresh results.
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"remember","arguments":{"text":"rust cargo workspace modules","type":"fact","salience":0.9}}"#,
+            &same,
+        ],
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        !out[1].starts_with("unchanged"),
+        "after a write the etag must have changed: {}",
+        out[1]
+    );
+    assert!(out[1].contains("rust cargo"), "{}", out[1]);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn mcp_stats_cached_within_session_and_fresh_after_write() {
+    // #69: two stats calls in one server process return identical
+    // text; after a remember, stats reflects the new record
+    // immediately (the file stat changed, so the 60s TTL does not
+    // apply).
+    let f = tmpfile("stats-cache");
+    append_record(
+        &f,
+        rec(RecordType::Fact, "rust ownership borrow checker", 0.9),
+    )
+    .unwrap();
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"stats","arguments":{}}"#,
+            r#"{"name":"stats","arguments":{}}"#,
+            r#"{"name":"remember","arguments":{"text":"rust cargo workspace modules","type":"fact","salience":0.9}}"#,
+            r#"{"name":"stats","arguments":{}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert_eq!(out[0], out[1], "two stats calls must be identical");
+    assert!(out[0].contains("live_records: 1"), "{}", out[0]);
+    assert!(out[2].contains("stored #2"), "{}", out[2]);
+    assert!(out[3].contains("live_records: 2"), "{}", out[3]);
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}
+
+#[test]
+fn mcp_list_prefetch_serves_next_page_cached() {
+    // #70: page 1 then page 2 of a 25-record list — page 2 is
+    // served from the prefetch (marked `(cached)` on its first
+    // line), with no overlap or gaps; a different page size
+    // computes fresh.
+    let f = tmpfile("pages-prefetch");
+    for i in 1..=25 {
+        append_record(
+            &f,
+            rec(RecordType::Fact, &format!("memory number {i}"), 0.5),
+        )
+        .unwrap();
+    }
+    let out = mcp(
+        &f,
+        &[
+            r#"{"name":"list","arguments":{}}"#,
+            r#"{"name":"list","arguments":{"cursor":6}}"#,
+            r#"{"name":"list","arguments":{"limit":2}}"#,
+        ],
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert!(
+        !out[0].starts_with("(cached)"),
+        "page 1 is computed, not prefetched: {}",
+        out[0]
+    );
+    assert!(
+        out[1].starts_with("(cached)\n"),
+        "page 2 must be served from the prefetch: {}",
+        out[1]
+    );
+    assert!(out[1].ends_with("next cursor: end"), "{}", out[1]);
+    assert_eq!(recall_ids(&out[0]), (6..=25).rev().collect::<Vec<u64>>());
+    assert_eq!(recall_ids(&out[1]), vec![5, 4, 3, 2, 1]);
+    assert!(
+        !out[2].starts_with("(cached)"),
+        "a different page size is a fresh compute: {}",
+        out[2]
+    );
+    assert_eq!(recall_ids(&out[2]), vec![25, 24]);
+    let mut all = recall_ids(&out[0]);
+    all.extend(recall_ids(&out[1]));
+    all.sort_unstable();
+    assert_eq!(all, (1..=25).collect::<Vec<u64>>(), "no overlap, no gaps");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(ledger_file(&f));
+}

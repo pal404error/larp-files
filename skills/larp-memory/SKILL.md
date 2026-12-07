@@ -89,15 +89,25 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   — call `get` with the ids you actually need instead of paying for
   whole records up front. A record cut short shows `… [+N…]`; the
   record line carries its `#<id>`, so `get <id>` reads the rest. Every
-  recall ends with a receipt (`tokens used: X / Y, Z records`). A
-  repeated identical recall in the same session returns the cached text,
-  marked `(cached)`.
+  recall ends with a receipt (`tokens used: X / Y, Z records, etag: <hex>`).
+  Pass the etag back as `etag` and, when nothing changed since that
+  recall, the server replies `unchanged (etag …)` instead of the recall
+  text — zero tokens for a repeat that would have returned the same
+  memories. A repeated identical recall in the same session returns the cached text,
+  marked `(cached)`; the same recall with a different rendering
+  (`full` on/off, a different cap) reuses the cached ranking instead
+  of re-ranking. A standard session-start recall (no explicit types,
+  budget, or other flags) is served from one cached bundle, marked
+  `(bundle)` — computed once per file state, hot-pinned to the 20
+  most-returned memories, recomputed on any write.
   With `semantic: true`, recall fuses BM25 with the local vector index, so
   it finds paraphrases with no shared words ("unpaid bill" for an
   unpaid-invoice record). Use it when plain recall comes back empty or the
   recall for exact keywords (cheaper, no model). The index is built by
   `larp index` (or auto-built on first semantic recall); rebuild it
-  after a bulk import. Returns the best memories that fit the budget,
+  after a bulk import. Claude, Cursor and Codex all point at the same
+  file (`larp init --client <each>` writes the same path for every
+  client), so they share one `.vec` sidecar, not one per client. Returns the best memories that fit the budget,
   ranked as above, each line carrying
   score, salience, and timestamp so you can judge staleness. Falls back
   to BM25 with a note when the model or index is unavailable.
@@ -122,8 +132,13 @@ Cursor, VS Code, Codex, and opencode configs). The server command is
   and remember the path; long memories crowd out everything else.
 - `list` — list live memories, newest first, 20 at a time (`limit`,
   default 20; `cursor`, the id to continue after). The last line is
-  `next cursor: <id>` or `next cursor: end`.
-- `stats` — counts, size, live vs superseded, token estimate.
+  `next cursor: <id>` or `next cursor: end`. The next page is
+  prefetched when a page is served, so the follow-up call returns it
+  with a `(cached)` first line.
+- `stats` — counts, size, live vs superseded, token estimate. The MCP
+  `stats` reply is cached for 60s; a file change recomputes it
+  immediately, so a minute of staleness only applies when nothing
+  changed.
   Records below salience 0.2 are hidden from recall, `list` and the
   live counts (`below_salience_floor: N` says how many); `get` by id
   still returns one.
@@ -162,7 +177,7 @@ larp recall --pin-top rust   # boost the 5 most-returned memories from the ledge
 larp recall --semantic --two-pass rust   # BM25 first; semantic leg only on a miss (opt-in)
 larp list --limit 20        # newest first; `next cursor: <id>` pages on
 larp tokens                 # recall spend, last 7 days by day/type/query
-larp index                   # build the vector index for semantic recall
+larp index                   # build the vector index for semantic recall; reports new vs reused vectors, e.g. `indexed 1 new records (1 new chunks), reused 2 records` — re-indexing embeds only records missing from the sidecar, never the whole file again
 larp index --quant int8      # same, with int8 vectors (4x smaller sidecar; fp16 is the default, fp32 is exact)
 larp dict                    # train a shared zstd dictionary from this file's own records (<file>.dict); new records compress with it
 larp recall --semantic --max-tokens 2000 unpaid bill   # finds paraphrases

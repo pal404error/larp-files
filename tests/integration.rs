@@ -1,3 +1,4 @@
+use larp_memory::sidecar::{read_sidecar, sidecar_path};
 use larp_memory::{
     append_record, compact, crc32, create_file, escape_display, export_jsonl, import_jsonl,
     live_records, now_unix, parse_markdown, read_file, recall, recall_tagged, repair_file, search,
@@ -1595,4 +1596,207 @@ fn cli_remember_batch_stores_five_with_consecutive_ids_from_stdin() {
     assert_eq!(data.records.len(), 5);
     assert_eq!(data.records[4].id, 5);
     let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn cli_index_reports_new_vs_reused() {
+    // #66: index a file, append 1 record, index again — the second
+    // index reports 1 new / 2 reused, the sidecar still holds all
+    // three vectors, and a semantic recall after the incremental
+    // index finds the new record.
+    let dir = std::env::temp_dir().join(format!("larp-cli-index2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("memory.larp");
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let run = |args: &[&str]| -> std::process::Output {
+        Command::new(bin)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let fs = f.to_str().unwrap();
+    for text in ["the user prefers rust", "home base is Ottawa"] {
+        let out = run(&["--file", fs, "append", text]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run(&["--file", fs, "index"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("rebuilt index: 2 records"), "{text}");
+    let out = run(&["--file", fs, "append", "likes strong coffee"]);
+    assert!(out.status.success());
+    let out = run(&["--file", fs, "index"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("indexed 1 new records"), "{text}");
+    assert!(text.contains("reused 2 records"), "{text}");
+    let sidecar = read_sidecar(&sidecar_path(&f)).unwrap().unwrap();
+    assert_eq!(
+        sidecar.vectors.len(),
+        3,
+        "sidecar must still hold all vectors"
+    );
+    let out = run(&["--file", fs, "recall", "--semantic", "strong coffee"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("likes strong coffee"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_clients_share_one_file_and_one_sidecar() {
+    // #67 (DONE-by-verification): `larp init --client` writes the
+    // SAME file path for claude, cursor and codex, and
+    // `sidecar_path` is purely a function of that path — so three
+    // clients share one `.vec`, not three.
+    let dir = std::env::temp_dir().join(format!("larp-init-clients-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("memory.larp");
+    let fs = f.to_str().unwrap().to_string();
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let config_path = |client: &str, cwd: &std::path::Path, config: &str| -> String {
+        let out = Command::new(bin)
+            .arg("--file")
+            .arg(&fs)
+            .arg("init")
+            .arg("--client")
+            .arg(client)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = std::fs::read_to_string(cwd.join(config)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["mcpServers"]["larp-memory"]["args"][2]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let claude_dir = dir.join("claude");
+    let cursor_dir = dir.join("cursor");
+    let codex_dir = dir.join("codex");
+    for d in [&claude_dir, &cursor_dir, &codex_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let claude_path = config_path("claude", &claude_dir, ".mcp.json");
+    let cursor_path = config_path("cursor", &cursor_dir, ".cursor/mcp.json");
+    // Codex prints its config to stdout instead of writing a file.
+    let out = Command::new(bin)
+        .arg("--file")
+        .arg(&fs)
+        .arg("init")
+        .arg("--client")
+        .arg("codex")
+        .current_dir(&codex_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let codex_stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        codex_stdout.contains("[mcp_servers.larp-memory]"),
+        "{codex_stdout}"
+    );
+    assert_eq!(
+        claude_path, cursor_path,
+        "claude and cursor must point at the same file"
+    );
+    assert!(
+        codex_stdout.contains(&claude_path),
+        "codex must point at the same file too: {codex_stdout}"
+    );
+    // One file path -> one sidecar path, whatever the client.
+    assert_eq!(
+        sidecar_path(std::path::Path::new(&claude_path)),
+        sidecar_path(&f)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_semantic_recall_reuses_query_vector_across_budgets() {
+    // #63: two identical semantic recalls with different budgets
+    // re-run the ranking (the ranking key differs on max_tokens),
+    // so the second reuses the cached query vector instead of
+    // re-embedding. Both must find the invoice first. (The cache
+    // struct itself is unit-tested in src/mcp.rs; this is the
+    // end-to-end behaviour.)
+    let f = tmpfile("mcp-qvec");
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let mut child = Command::new(bin)
+        .arg("--file")
+        .arg(&f)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"text\":\"client will not pay the outstanding invoice\",\"type\":\"fact\",\"salience\":0.9}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"text\":\"prefers rust\",\"type\":\"fact\",\"salience\":0.9}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"unpaid bill\",\"semantic\":true,\"max_tokens\":500}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"query\":\"unpaid bill\",\"semantic\":true,\"max_tokens\":2000}}}\n",
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    let first_id = |v: &serde_json::Value| -> String {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with('#'))
+            .unwrap_or("")
+            .to_string()
+    };
+    let t4 = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let t5 = lines[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t4.contains("outstanding invoice"), "{t4}");
+    assert!(t5.contains("outstanding invoice"), "{t5}");
+    assert_eq!(
+        first_id(&lines[3]),
+        first_id(&lines[4]),
+        "same query, different budget: the invoice must rank first both times:\n{t4}\n{t5}"
+    );
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(f.with_extension("larp.ledger"));
 }
