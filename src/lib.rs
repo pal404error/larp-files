@@ -756,7 +756,7 @@ fn add_summary_meta(record: &mut Record) {
 ///
 /// - leading/trailing whitespace trimmed;
 /// - a leading question portion stripped when the split is unambiguous
-///   (#38 — see [`strip_leading_question`]);
+///   (#38 — see `strip_leading_question`);
 /// - runs of blank lines collapsed to a single blank line (each line's
 ///   trailing whitespace trimmed; leading indentation kept);
 /// - a trailing run of two or more of `.` `!` `?` collapsed to its last
@@ -963,7 +963,7 @@ pub fn now_unix() -> i64 {
 ///
 /// Priority is deliberate: an episode's lead (two sentences) is its
 /// summary, so the auto-TL;DR is only computed for non-episodes (see
-/// [`add_summary_meta`]) — the lead is what an episode's recall
+/// `add_summary_meta`) — the lead is what an episode's recall
 /// shows. An explicit TL;DR still wins over the lead, because the
 /// caller chose it.
 pub fn record_summary(r: &Record) -> String {
@@ -2116,7 +2116,7 @@ pub struct RecallOptions {
     /// ledger (see [`top_returned_ids`]). Empty means no pinning.
     /// Pinned records get a score boost ([`PIN_BOOST`]) and the fill
     /// stops early once the pinned records picked so far cover every
-    /// query term (same "covered" definition as [`prune_covered`]).
+    /// query term (same "covered" definition as `prune_covered`).
     pub pin_ids: Vec<u64>,
 }
 
@@ -2256,7 +2256,7 @@ fn span_matches(span: &str, term: &str) -> bool {
 /// unrecalled for a year is probably dead, and the decay is what
 /// surfaces that); corrections NEVER decay (`None`) — they are
 /// authoritative, the record of what changed, so age alone must not
-/// demote them. The decay is ranking-time only (see [`type_decay`]),
+/// demote them. The decay is ranking-time only (see `type_decay`),
 /// never a stored mutation.
 pub fn decay_half_life_days(rtype: RecordType) -> Option<f64> {
     match rtype {
@@ -2313,7 +2313,7 @@ pub fn type_salience_multiplier(rtype: RecordType) -> f64 {
 /// 30)` — a record written today gets 1.5×, at 30 days ~1.18×, at 90
 /// days ~1.02×, and older records ~1.0×. It applies to facts,
 /// preferences and corrections only: episodes already carry recency
-/// in [`type_decay`], and applying both would double-count recency
+/// in `type_decay`, and applying both would double-count recency
 /// for episodes. (Facts and preferences also decay now, #72, but on
 /// a 365-day half-life — the 30-day boost and the 365-day decay
 /// barely overlap, so the double-count there is negligible.)
@@ -3716,7 +3716,7 @@ pub struct ExtractReport {
 
 /// Mine stable preferences out of episodes into short preference
 /// records (#44). Each episode sentence is scanned for the explicit
-/// preference patterns in [`preference_sentence`] — `prefer(s|red)`,
+/// preference patterns in `preference_sentence` — `prefer(s|red)`,
 /// a subject pronoun + `like(s)/love(s)/hate(s)/dislike(s)`, or a
 /// subject pronoun + `always/never` — and each matching sentence
 /// becomes one short preference record (`larp.extracted_from` naming
