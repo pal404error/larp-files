@@ -86,20 +86,15 @@ fn mcp(f: &PathBuf, calls: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The model dir holding tokenizer.json, if one is configured here
-/// (`$LARP_MODEL_DIR`, else the cache dir); `None` when absent.
+/// The model dir holding tokenizer.json, if one is configured here;
+/// `None` when absent. This must be the library's own resolution
+/// (`embed::model_dir`): the old helper re-implemented it with
+/// `$HOME` only, which is unset on Windows, so a model the library
+/// could see (repo-relative cache dir) was invisible to the test
+/// and the semantic half was silently skipped there.
 fn model_dir() -> Option<PathBuf> {
-    let from_env = std::env::var("LARP_MODEL_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer.json").is_file());
-    if from_env.is_some() {
-        return from_env;
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".cache").join("larp").join("models"))
-        .filter(|d| d.join("tokenizer.json").is_file())
+    let dir = larp_memory::embed::model_dir();
+    dir.join("tokenizer.json").is_file().then_some(dir)
 }
 
 // ---------- #11 type-routed queries ----------

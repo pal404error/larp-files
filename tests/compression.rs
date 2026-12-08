@@ -487,12 +487,12 @@ fn cli_index_quant_flag_controls_sidecar_size() {
     // #34 end to end over the CLI: `larp index --quant int8` produces
     // a smaller sidecar than `--quant fp16`. Needs the embedding model;
     // skipped when no model dir is configured (same convention as
-    // recall_budget.rs).
-    let model_dir = std::env::var("LARP_MODEL_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer.json").is_file());
-    let Some(_dir) = model_dir else {
+    // recall_budget.rs). The check must use the library's own
+    // resolution: `$HOME` is unset on Windows, so an env-only check
+    // would skip here while the library sees a model in its
+    // repo-relative cache dir.
+    let dir = larp_memory::embed::model_dir();
+    let Some(_dir) = dir.join("tokenizer.json").is_file().then_some(dir) else {
         eprintln!("skipping cli_index_quant_flag_controls_sidecar_size: no model dir");
         return;
     };

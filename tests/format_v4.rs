@@ -47,10 +47,11 @@ fn cli(f: &Path, args: &[&str]) -> (bool, String) {
 }
 
 fn model_dir() -> Option<PathBuf> {
-    std::env::var("LARP_MODEL_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer.json").is_file())
+    // The library's own resolution (see recall_budget.rs): `$HOME`
+    // is unset on Windows, so a hand-rolled `$HOME`-only check would
+    // miss a model the library can see and silently skip this test.
+    let dir = larp_memory::embed::model_dir();
+    dir.join("tokenizer.json").is_file().then_some(dir)
 }
 
 // ---------- test-local v3 writer (mirrors the documented v3 layout) ----------
@@ -595,8 +596,8 @@ fn torn_manifest_recovers_by_scanning() {
     let data = read_file(&f).unwrap();
     assert!(data.manifest_torn, "manifest must be reported torn");
     assert_eq!(data.records.len(), 5);
-    for i in 0..5 {
-        assert_eq!(data.records[i].text, format!("manifest record {i}"));
+    for (i, record) in data.records.iter().enumerate().take(5) {
+        assert_eq!(record.text, format!("manifest record {i}"));
     }
     let _ = std::fs::remove_file(&f);
 }
