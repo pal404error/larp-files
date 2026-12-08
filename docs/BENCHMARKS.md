@@ -9,16 +9,23 @@ Machine: this dev VM. Re-run to reproduce.
 | Metric | Value |
 |---|---|
 | Records | 10,000 |
-| .larp (v3, varint + zstd/raw) size | 881,091 bytes |
+| .larp (v4, block-compressed segments) size | 189,819 bytes |
 | Markdown dump size | 1,147,515 bytes |
 | JSONL size | 1,211,242 bytes |
-| .larp vs Markdown | **76.8%** |
-| .larp vs JSONL | **72.7%** |
-| Bulk write (10k records) | 99 ms |
-| Search (avg, 10k records) | 5.85 ms |
-| Recall (avg, 10k records) | 5.20 ms |
-| Single append on 10k file | 4 ms |
-| Recall at 2000-token budget | 181 records, 1991 tokens used |
+| .larp vs Markdown | **16.5%** |
+| .larp vs JSONL | **15.7%** |
+| Bulk write (10k records) | 15 ms |
+| Search (avg, 10k records) | 6.85 ms |
+| Recall (avg, 10k records) | 6.05 ms |
+| Single append on 10k file | 1 ms |
+| Recall at 2000-token budget | 3 records, 33 tokens used |
+
+Sizes and token counts are the no-model (chars/4) numbers — the CI
+benchmarks job has no model cached. With the exact tokenizer the same
+file is 190,717 bytes and the recall uses 27 tokens. The v3 numbers
+were 881,091 bytes (76.8% of Markdown) and 181 records / 1,991 tokens;
+the recall drop is the deliberate #20 short-query cap (a 1-word query
+serves at most 3 records), not a regression — see below.
 
 ![File size chart](benchmark-chart.svg)
 
@@ -54,9 +61,12 @@ The latency baseline was regenerated for this intentional change, and
 the gate still guards against future 3x regressions.
 
 **The token story is the real win.** The full 10,000-record Markdown file is
-~287,000 tokens (bytes/4 estimate). Token-budget recall serves the 181
-best memories in 1,991 tokens — **99.3% fewer tokens** than a full-file dump.
-That, not raw bytes, is what saves agent cost.
+~287,000 tokens (bytes/4 estimate). Under v3, token-budget recall served
+the 181 best memories in 1,991 tokens — **99.3% fewer tokens** than a
+full-file dump. Under v4 the same 1-word bench query ("rust") serves 3
+records in 33 tokens: the #20 short-query cap trades breadth for tokens
+on short queries, deliberately. A longer, specific query still fills
+the budget the old way. That, not raw bytes, is what saves agent cost.
 
 ## Format v4 (2.0.0, 2026-12-08)
 

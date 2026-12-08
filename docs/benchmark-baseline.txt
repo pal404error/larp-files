@@ -3,14 +3,23 @@
 # To update after an intentional change: re-run the bench, replace the
 # values below with the new output, and say why in the commit message.
 # Lines starting with # are ignored by the check script.
+# Size/count values below are the no-model (chars/4) numbers: the CI
+# benchmarks job has no model cached, and the stored per-record token
+# counts (#82) make larp_bytes differ slightly with the exact
+# tokenizer (190,717) vs chars/4 (189,819). Latencies are the v1.2
+# runner numbers, unchanged — the CI run passes them.
+# v2.0 (2026-12-08): format v4 block packing drops the file to 16.5%
+# of Markdown (was 76.8%), and the #20 short-query cap (a 1-word
+# query serves at most 3 records, deliberate default-on) drops the
+# 2000-token recall from 181 records / 1991 tokens to 3 / 33.
 records: 10000
-larp_bytes: 881091
+larp_bytes: 189819
 md_bytes: 1147515
 jsonl_bytes: 1211242
-larp_vs_md_pct: 76.8
-larp_vs_jsonl_pct: 72.7
+larp_vs_md_pct: 16.5
+larp_vs_jsonl_pct: 15.7
 bulk_write_ms: 99
 search_avg_ms: 5.85
 recall_avg_ms: 5.20
 single_append_ms: 4
-recall_2000_tokens: picked=181 used=1991
+recall_2000_tokens: picked=3 used=33

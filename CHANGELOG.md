@@ -7,6 +7,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), adherin
 
 ## [Unreleased]
 
+### Fixed
+- **CI green again after the v2.0 push:** the lint job failed on
+  `clippy::needless_bool` (clippy 1.100) in the preference-extraction
+  heuristic — now returns the boolean directly. Both Windows jobs
+  failed to compile: v4 selective reads used the Unix-only
+  `File::read_at` — now a cross-platform `positioned_read`
+  (`read_at` on Unix, `seek_read` on Windows). The macOS test
+  `init_clients_share_one_file_and_one_sidecar` failed because
+  `larp init` writes the canonical `/private/var/…` path while the
+  test compared against the raw `/var/folders/…` temp path — the
+  test now canonicalizes both sides.
+- **Bench baseline updated to v4:** the Benchmarks gate failed on
+  `picked: 3 < 181` — the #20 short-query cap (deliberate
+  default-on: a 1-word query serves at most 3 records). Baseline is
+  now the no-model numbers (larp 189,819 B, 16.5% of Markdown,
+  picked=3, used=33); see `docs/benchmark-baseline.txt`.
+
 ---
 
 ## [2.0.0] — 2026-12-08

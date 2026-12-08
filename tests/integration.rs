@@ -1797,10 +1797,13 @@ fn init_clients_share_one_file_and_one_sidecar() {
         "codex must point at the same file too: {codex_stdout}"
     );
     // One file path -> one sidecar path, whatever the client.
-    assert_eq!(
-        sidecar_path(std::path::Path::new(&claude_path)),
-        sidecar_path(&f)
-    );
+    // Canonicalize both sides first: on macOS temp_dir() is
+    // /var/folders/… (a symlink to /private/var/…), and `larp init`
+    // writes the canonical path into the config, so the raw temp path
+    // and the config path spell the same file differently.
+    let claude_canon = std::fs::canonicalize(&claude_path).unwrap();
+    let f_canon = std::fs::canonicalize(&f).unwrap();
+    assert_eq!(sidecar_path(&claude_canon), sidecar_path(&f_canon));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

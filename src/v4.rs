@@ -38,7 +38,6 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 // ---------- Constants ----------
@@ -2472,6 +2471,31 @@ fn enrich_adopted(
 
 // ---------- Selective reads (#88) ----------
 
+/// Positioned read: `read_at` on Unix, `seek_read` on Windows (same
+/// signature, same semantics). v4 selective reads need it on every
+/// platform — the Unix-only `FileExt::read_at` did not compile on
+/// Windows at all.
+#[cfg(unix)]
+fn positioned_read(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn positioned_read(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn positioned_read(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    // Best-effort fallback: seek + read on a cloned handle.
+    use std::io::Read;
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read(buf)
+}
+
 /// Read `len` bytes at `offset` from `file`, counting them in
 /// `counter`. A short read is an error (the file changed under us).
 fn read_at_counted(
@@ -2482,7 +2506,7 @@ fn read_at_counted(
 ) -> Result<(), String> {
     let mut read = 0usize;
     while read < buf.len() {
-        match file.read_at(&mut buf[read..], offset + read as u64) {
+        match positioned_read(file, &mut buf[read..], offset + read as u64) {
             Ok(0) => return Err("unexpected end of file".to_string()),
             Ok(n) => {
                 read += n;

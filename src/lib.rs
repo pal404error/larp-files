@@ -3700,10 +3700,7 @@ fn preference_sentence(sentence: &str) -> bool {
     // subject. The pronoun anchor is the same guard as above — "the
     // weather is never predictable" has no subject pronoun and does
     // not match.
-    if words.len() >= 3 && SUBJECTS.contains(&words[0]) && matches!(words[1], "always" | "never") {
-        return true;
-    }
-    false
+    words.len() >= 3 && SUBJECTS.contains(&words[0]) && matches!(words[1], "always" | "never")
 }
 
 /// What a `larp extract-preferences` run (#44) did.
