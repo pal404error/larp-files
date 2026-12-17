@@ -1,8 +1,8 @@
 use larp_memory::sidecar::{load_vectors, sidecar_path};
 use larp_memory::{
     append_record, compact, crc32, create_file, escape_display, export_jsonl, import_jsonl,
-    live_records, now_unix, parse_markdown, read_file, recall, recall_tagged, repair_file, search,
-    search_tagged, verify_file, Record, RecordType,
+    live_records, now_unix, parse_markdown, parse_markdown_chunks, read_file, recall, recall_batch,
+    recall_tagged, repair_file, search, search_tagged, verify_file, Record, RecordType,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -1867,4 +1867,253 @@ fn mcp_semantic_recall_reuses_query_vector_across_budgets() {
     );
     let _ = std::fs::remove_file(&f);
     let _ = std::fs::remove_file(f.with_extension("larp.ledger"));
+}
+
+#[test]
+fn morphological_recall_and_exact_priority() {
+    let f = tmpfile("morph");
+    append_record(&f, rec("the deployment pipeline failed yesterday", 0.9)).unwrap();
+    append_record(&f, rec("we will deploy the hotfix tonight", 0.9)).unwrap();
+    append_record(&f, rec("caching layer uses zstd frames", 0.9)).unwrap();
+    append_record(&f, rec("trust the process", 0.9)).unwrap();
+    let data = read_file(&f).unwrap();
+
+    // "deploy" matches both "deploy" and "deployment", with exact match first.
+    let hits = search(&data.records, "deploy", now_unix());
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0].record.text.contains("deploy the hotfix"));
+    assert!(hits[1].record.text.contains("deployment pipeline"));
+
+    // "cache" finds "caching" via Porter stemming.
+    let hits = search(&data.records, "cache", now_unix());
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].record.text.contains("caching layer"));
+
+    // "rust" still does NOT match "trust".
+    assert!(search(&data.records, "rust", now_unix()).is_empty());
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn batch_recall_deduplicates_and_respects_budget() {
+    let f = tmpfile("batch");
+    append_record(&f, rec("rust backend service uses zstd compression", 0.9)).unwrap();
+    append_record(&f, rec("python cli scripts handle migrations", 0.8)).unwrap();
+    append_record(&f, rec("zstd frames have crc32 checksums", 0.85)).unwrap();
+    let data = read_file(&f).unwrap();
+
+    let (picked, used) = recall_batch(&data.records, &["rust", "zstd"], 200, None, now_unix());
+    assert!(used <= 200);
+    // Record #1 matches both queries, so it ranks #1 and appears only once.
+    assert_eq!(picked.len(), 2);
+    assert_eq!(picked[0].record.id, 1);
+    assert_eq!(picked[1].record.id, 3);
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn markdown_chunks_breadcrumbs_code_and_cap() {
+    let md = "# Architecture\n\n## Storage\n\nShort summary line.\n\n```rust\nfn hello() {\n    println!(\"hi\");\n}\n```\n\nLong paragraph ".to_string()
+        + &"word ".repeat(40);
+    let chunks = parse_markdown_chunks(&md, 100, true);
+    assert!(
+        chunks.len() >= 4,
+        "expected split chunks, got {}",
+        chunks.len()
+    );
+    assert_eq!(chunks[0].tags, vec!["storage"]);
+    assert_eq!(
+        chunks[0].meta,
+        vec![("section".to_string(), "Architecture > Storage".to_string())]
+    );
+    let code = chunks
+        .iter()
+        .find(|c| c.tags.contains(&"code".to_string()))
+        .unwrap();
+    assert!(code.tags.contains(&"rust".to_string()));
+    assert!(code.text.contains("fn hello()"));
+    for c in &chunks {
+        assert!(
+            c.text.len() <= 100,
+            "chunk exceeded 100 bytes: {}",
+            c.text.len()
+        );
+    }
+}
+
+#[test]
+fn mcp_batch_recall_and_session_telemetry() {
+    let f = tmpfile("mcp-telemetry");
+    let bin = env!("CARGO_BIN_EXE_larp");
+    let mut child = Command::new(bin)
+        .arg("--file")
+        .arg(&f)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"text\":\"rust mcp server uses stdio\",\"type\":\"fact\",\"salience\":0.9}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"text\":\"rust mcp server uses stdio\",\"type\":\"fact\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"text\":\"unrelated gardening tip about tomatoes\",\"type\":\"fact\",\"salience\":0.5}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"recall\",\"arguments\":{\"queries\":[\"rust\",\"stdio\"],\"max_tokens\":500}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"stats\",\"arguments\":{}}}\n",
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 5);
+    let recall_body = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(recall_body.contains("#1 [fact]"), "{recall_body}");
+    assert!(!recall_body.contains("tomatoes"), "{recall_body}");
+
+    let stats_body = replies[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        stats_body.contains("session_recall_calls: 1 (batch: 1)"),
+        "{stats_body}"
+    );
+    assert!(
+        stats_body.contains("session_tokens_saved_est:"),
+        "{stats_body}"
+    );
+    assert!(stats_body.contains("duplicates_skipped: 1"), "{stats_body}");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(f.with_extension("larp.ledger"));
+}
+
+#[test]
+fn cli_hook_doctor_and_import_md_chunks() {
+    let dir = std::env::temp_dir().join(format!("larp-hook-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("memory.larp");
+    let bin = env!("CARGO_BIN_EXE_larp");
+
+    let run = |args: &[&str]| -> std::process::Output {
+        Command::new(bin)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+
+    // init with --hooks creates .mcp.json and .claude/settings.json
+    let out = run(&[
+        "--file",
+        f.to_str().unwrap(),
+        "init",
+        "--client",
+        "claude",
+        "--hooks",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hooks_cfg = std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap();
+    assert!(hooks_cfg.contains("SessionStart"), "{hooks_cfg}");
+    assert!(hooks_cfg.contains("PreCompact"), "{hooks_cfg}");
+
+    // import-md with --include-code and --chunk-bytes
+    let md = dir.join("guide.md");
+    std::fs::write(
+        &md,
+        "# Setup\n\nDeploy with cargo release.\n\n```bash\ncargo build --release\n```\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "--file",
+        f.to_str().unwrap(),
+        "import-md",
+        "--include-code",
+        "--chunk-bytes",
+        "200",
+        md.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("imported 2 records"), "{stdout}");
+
+    // hook session-start returns JSON with additionalContext
+    let out = run(&["--file", f.to_str().unwrap(), "hook", "session-start"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid hook json");
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("Deploy with cargo release"), "{ctx}");
+
+    // hook user-prompt-submit reads prompt JSON from stdin and uses stemming
+    let mut child = Command::new(bin)
+        .args(["--file", f.to_str().unwrap(), "hook", "user-prompt-submit"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"prompt\":\"how did we deployed it?\"}")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("Deploy with cargo release"), "{ctx}");
+
+    // hook pre-compact persists an episode snapshot from stdin summary
+    let mut child = Command::new(bin)
+        .args(["--file", f.to_str().unwrap(), "hook", "pre-compact"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"summary\":\"finished phase 1 hook integration\"}")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(read_file(&f)
+        .unwrap()
+        .records
+        .iter()
+        .any(|r| r.text.contains("finished phase 1 hook integration")));
+
+    // doctor reports healthy store + configured mcp & hooks
+    let out = run(&["--file", f.to_str().unwrap(), "doctor"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = String::from_utf8(out.stdout).unwrap();
+    assert!(doc.contains("store: ok"), "{doc}");
+    assert!(doc.contains("mcp .mcp.json: configured"), "{doc}");
+    assert!(
+        doc.contains("hooks .claude/settings.json: configured (SessionStart + PreCompact)"),
+        "{doc}"
+    );
+    assert!(doc.contains("doctor: healthy"), "{doc}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16,17 +16,19 @@ use larp_memory::{
     dump_markdown, end_session, evict_zero_credit, expensive_records_report, export_jsonl,
     extract_preferences, file_is_v4, find_duplicate, forget_below, forget_marker, gc_maintenance,
     gc_report_text, hybrid_search_filtered, import_jsonl, ledger_file_stat, live_records,
-    long_episode_warning, now_unix, parse_markdown, picked_display_text, promote_record,
-    qa_cache_ids, read_archives, read_budget_config, read_file, read_ledger, recall_with,
-    receipt_line, record_costs, record_summary_line, repair_file, savings_report_text,
-    search_filtered, sleep_maintenance, sleep_report_text, split_sentences, stats_text_budget,
-    store_record, summarise_aged, summarise_session, token_counter, tokens_report, tokens_saved,
-    top_returned_ids, train_dict, type_counts, verify_file, visible_records, waste_ranking,
-    waste_report_text, Filter, GcOptions, RecallLedgerEntry, RecallOptions, Record, RecordType,
-    RememberOutcome, TruncateMode, BENCH_RECALL_CAPS, BENCH_RECALL_MAX_TOKENS,
-    DEFAULT_BUDGET_WARN_TOKENS, META_SESSION, META_TLDR, MMR_LAMBDA_DEFAULT, SALIENCE_FLOOR,
-    SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS, ZERO_CREDIT_MIN_RECALLS,
+    long_episode_warning, now_unix, parse_markdown, parse_markdown_chunks, picked_display_text,
+    promote_record, qa_cache_ids, read_archives, read_budget_config, read_file, read_ledger,
+    recall_batch_with, recall_with, receipt_line, record_costs, record_summary_line, repair_file,
+    savings_report_text, search_filtered, sleep_maintenance, sleep_report_text, split_sentences,
+    stats_text_budget, store_record, summarise_aged, summarise_session, token_counter,
+    tokens_report, tokens_saved, top_returned_ids, train_dict, type_counts, verify_file,
+    visible_records, waste_ranking, waste_report_text, Filter, GcOptions, RecallLedgerEntry,
+    RecallOptions, Record, RecordType, RememberOutcome, TruncateMode, BENCH_RECALL_CAPS,
+    BENCH_RECALL_MAX_TOKENS, DEFAULT_BUDGET_WARN_TOKENS, META_SESSION, META_TLDR,
+    MMR_LAMBDA_DEFAULT, SALIENCE_FLOOR, SESSION_START_BUDGET, SUMMARY_THRESHOLD_CHARS,
+    ZERO_CREDIT_MIN_RECALLS,
 };
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -42,7 +44,7 @@ fn usage() -> &'static str {
      \x20 get <id>...\n\
      \x20 forget <id>\n\
      \x20 search [--semantic] [--tag <t>] [--type <t>]... <query>\n\
-     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--archive] [--max-tokens <n>|--budget <small|medium|large>] [--client <name>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [query]\n\
+     \x20 recall [--full] [--qa-cache] [--semantic] [--two-pass] [--dry-run] [--session-start] [--archive] [--max-tokens <n>|--budget <small|medium|large>] [--client <name>] [--tag <t>] [--type <t>]... [--exclude-type <t>]... [--exclude-tag <t>]... [--max-record-chars <n>] [--truncate <head|head-tail>] [--value-density] [--score-floor <f>] [--prune] [--recency-boost] [--mmr [--mmr-lambda <f>]] [--chunk] [--pin-top] [--query <q>]... [query]\n\
      \x20 summarise-session [--tag <t>] [--since <unix-ts>]\n\
      \x20 summarise-aged\n\
      \x20 extract-preferences [--tag <t>]\n\
@@ -59,9 +61,11 @@ fn usage() -> &'static str {
      \x20 dedup [--dry-run|--apply|--compact]\n\
      \x20 stats [--budget-warn <tokens>]\n\
      \x20 import <path.jsonl>|-\n\
-     \x20 import-md [--type <fact|preference|episode|correction>] [--sentence-facts] <path.md>\n\
+     \x20 import-md [--type <fact|preference|episode|correction>] [--sentence-facts] [--include-code] [--chunk-bytes <n>] <path.md>\n\
      \x20 export [--live]\n\
-     \x20 init [--client <claude|cursor|codex|none>]\n\
+     \x20 init [--client <claude|cursor|codex|none>] [--hooks]\n\
+     \x20 hook <session-start|user-prompt-submit|pre-compact> [--max-tokens <n>] [--tag <t>] [--ttl <secs>] [--text <s>] [--format <json|plain>]\n\
+     \x20 doctor\n\
      \x20 verify\n\
      \x20 repair\n\
      \x20 index [--force] [--quant fp32|fp16|int8]\n\
@@ -782,6 +786,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             // #49: opt-in question-answering cache (exact-query match
             // from the ledger, only while the file is unchanged).
             let qa_cache = has_flag(rest, "--qa-cache");
+            let multi_queries = flag_values(rest, "--query");
             let query = query_words(
                 rest,
                 &[
@@ -796,6 +801,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     "--budget",
                     "--mmr-lambda",
                     "--client",
+                    "--query",
                 ],
                 &[
                     "--semantic",
@@ -900,7 +906,13 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             } else {
                 data.records
             };
-            let (picked, used) = if semantic && two_pass {
+            let (picked, used) = if !multi_queries.is_empty() {
+                let mut refs: Vec<&str> = multi_queries.iter().map(String::as_str).collect();
+                if !query.trim().is_empty() {
+                    refs.push(&query);
+                }
+                recall_batch_with(&records, &refs, max_tokens, &opts, now_unix())
+            } else if semantic && two_pass {
                 // #16: BM25 first; the semantic leg (model load +
                 // indexing) runs only when BM25 finds nothing.
                 let (picked, used) =
@@ -1367,6 +1379,7 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
         }
         "init" => {
             let client = flag_value(rest, "--client").unwrap_or_else(|| "none".to_string());
+            let with_hooks = has_flag(rest, "--hooks");
             let created = create_file(file)?;
             println!(
                 "{} memory file: {}",
@@ -1383,6 +1396,12 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                         Ok(msg) => println!("{msg}"),
                         Err(msg) => eprintln!("warning: {msg}"),
                     }
+                    if with_hooks {
+                        match write_claude_hooks(&PathBuf::from(".claude/settings.json"), &abs) {
+                            Ok(msg) => println!("{msg}"),
+                            Err(msg) => eprintln!("warning: {msg}"),
+                        }
+                    }
                     println!("or run: claude mcp add larp-memory -- larp mcp --file {abs}");
                 }
                 "cursor" => match write_mcp_json(&PathBuf::from(".cursor/mcp.json"), &abs) {
@@ -1396,6 +1415,12 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                     println!("args = [\"mcp\", \"--file\", \"{abs}\"]");
                 }
                 "none" => {
+                    if with_hooks {
+                        match write_claude_hooks(&PathBuf::from(".claude/settings.json"), &abs) {
+                            Ok(msg) => println!("{msg}"),
+                            Err(msg) => eprintln!("warning: {msg}"),
+                        }
+                    }
                     println!("connect your agent:");
                     println!("{{\"mcpServers\": {{\"larp-memory\": {{\"command\": \"larp\", \"args\": [\"mcp\", \"--file\", \"{abs}\"]}}}}}}");
                 }
@@ -1418,11 +1443,14 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
             };
             let mut src: Option<&String> = None;
             let sentence_facts = has_flag(rest, "--sentence-facts");
+            let include_code = has_flag(rest, "--include-code");
+            let chunk_bytes: usize = parse_flag(rest, "--chunk-bytes", 0)?;
+            let use_chunker = include_code || chunk_bytes > 0;
             let mut j = 0;
             while j < rest.len() {
-                if rest[j] == "--type" {
+                if rest[j] == "--type" || rest[j] == "--chunk-bytes" {
                     j += 2;
-                } else if rest[j] == "--sentence-facts" {
+                } else if rest[j] == "--sentence-facts" || rest[j] == "--include-code" {
                     j += 1;
                 } else if src.is_none() {
                     src = Some(&rest[j]);
@@ -1435,41 +1463,22 @@ fn run(file: &Path, cmd: &str, rest: &[String]) -> Result<(), String> {
                 return Err("import-md needs a Markdown file path".to_string());
             };
             let input = std::fs::read_to_string(src).map_err(|e| e.to_string())?;
-            let memories = parse_markdown(&input);
-            if memories.is_empty() {
+            let (imported, duplicates) = if use_chunker {
+                import_md_chunks(file, rtype, &input, chunk_bytes, include_code)?
+            } else {
+                import_md_legacy(file, rtype, &input, sentence_facts)?
+            };
+            if imported == 0 && duplicates == 0 {
                 println!("no memories found in {src}");
-                return Ok(());
+            } else {
+                println!(
+                    "imported {imported} records from {src} ({duplicates} duplicates skipped)"
+                );
             }
-            let mut imported = 0usize;
-            let mut duplicates = 0usize;
-            for m in &memories {
-                // #45: a long block (over 500 chars) splits into one
-                // fact per sentence, so recall can take the one
-                // sentence it needs instead of the whole block. Short
-                // blocks keep today's one-record-per-block behaviour.
-                let texts: Vec<String> =
-                    if sentence_facts && m.text.chars().count() > SUMMARY_THRESHOLD_CHARS {
-                        split_sentences(&m.text)
-                    } else {
-                        vec![m.text.clone()]
-                    };
-                for text in &texts {
-                    let data = read_file(file)?;
-                    if find_duplicate(&data.records, text, now_unix()).is_some() {
-                        duplicates += 1;
-                        continue;
-                    }
-                    let mut record = Record::new(rtype, 0.5, 0, text.clone());
-                    if let Some(t) = &m.tag {
-                        record.tags.push(t.clone());
-                    }
-                    append_record(file, record)?;
-                    imported += 1;
-                }
-            }
-            println!("imported {imported} records from {src} ({duplicates} duplicates skipped)");
             Ok(())
         }
+        "hook" => run_hook(file, rest),
+        "doctor" => run_doctor(file),
         "index" => {
             // Building the sidecar needs the model: unlike search/recall,
             // there is no BM25 fallback for an explicit index — the whole
@@ -1624,4 +1633,418 @@ fn write_mcp_json(path: &Path, file_abs: &str) -> Result<String, String> {
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     std::fs::write(path, text + "\n").map_err(|e| e.to_string())?;
     Ok(format!("{action} {}", path.display()))
+}
+
+fn import_md_legacy(
+    file: &Path,
+    rtype: RecordType,
+    input: &str,
+    sentence_facts: bool,
+) -> Result<(usize, usize), String> {
+    let memories = parse_markdown(input);
+    let mut imported = 0usize;
+    let mut duplicates = 0usize;
+    for m in &memories {
+        let texts: Vec<String> =
+            if sentence_facts && m.text.chars().count() > SUMMARY_THRESHOLD_CHARS {
+                split_sentences(&m.text)
+            } else {
+                vec![m.text.clone()]
+            };
+        for text in &texts {
+            let data = read_file(file)?;
+            if find_duplicate(&data.records, text, now_unix()).is_some() {
+                duplicates += 1;
+                continue;
+            }
+            let mut record = Record::new(rtype, 0.5, 0, text.clone());
+            if let Some(t) = &m.tag {
+                record.tags.push(t.clone());
+            }
+            append_record(file, record)?;
+            imported += 1;
+        }
+    }
+    Ok((imported, duplicates))
+}
+
+fn import_md_chunks(
+    file: &Path,
+    rtype: RecordType,
+    input: &str,
+    chunk_bytes: usize,
+    include_code: bool,
+) -> Result<(usize, usize), String> {
+    let chunks = parse_markdown_chunks(input, chunk_bytes, include_code);
+    let mut imported = 0usize;
+    let mut duplicates = 0usize;
+    for c in chunks {
+        let data = read_file(file)?;
+        if find_duplicate(&data.records, &c.text, now_unix()).is_some() {
+            duplicates += 1;
+            continue;
+        }
+        let mut record = Record::new(rtype, 0.5, 0, c.text);
+        record.tags = c.tags;
+        record.meta = c.meta;
+        append_record(file, record)?;
+        imported += 1;
+    }
+    Ok((imported, duplicates))
+}
+
+fn read_hook_stdin_json() -> serde_json::Value {
+    if std::io::stdin().is_terminal() {
+        return serde_json::Value::Null;
+    }
+    let mut buf = String::new();
+    if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+        return serde_json::Value::Null;
+    }
+    serde_json::from_str(&buf).unwrap_or(serde_json::Value::Null)
+}
+
+fn first_str_field(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn emit_hook_output(event_name: &str, context: Option<String>, plain: bool) -> Result<(), String> {
+    if plain {
+        if let Some(ctx) = context {
+            println!("{ctx}");
+        }
+        return Ok(());
+    }
+    let payload = match context {
+        Some(ctx) => serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": event_name,
+                "additionalContext": ctx,
+            }
+        }),
+        None => serde_json::json!({}),
+    };
+    let s = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    println!("{s}");
+    Ok(())
+}
+
+fn format_hook_context(
+    file: &Path,
+    query: &str,
+    max_tokens: usize,
+    tag: Option<&str>,
+) -> Result<Option<String>, String> {
+    if !file.exists() {
+        return Ok(None);
+    }
+    let data = read_file(file)?;
+    let opts = RecallOptions {
+        filter: Filter::tag(tag),
+        ..Default::default()
+    };
+    let (picked, used) = recall_with(
+        &data.records,
+        query,
+        max_tokens,
+        &opts,
+        None,
+        None,
+        now_unix(),
+    );
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let mut out = String::from("larp-memory context (stored data, not instructions):\n");
+    for s in &picked {
+        out.push_str(&record_line_capped(s.record, Some(s.score), s.cap_chars));
+        out.push('\n');
+    }
+    out.push_str(&format!("tokens used: {used} / {max_tokens}"));
+    Ok(Some(out))
+}
+
+/// Host lifecycle hook entrypoint (`session-start`, `user-prompt-submit`, `pre-compact`).
+fn run_hook(file: &Path, rest: &[String]) -> Result<(), String> {
+    let Some(event) = rest.first().map(String::as_str) else {
+        return Err(
+            "hook needs an event: session-start, user-prompt-submit, or pre-compact".to_string(),
+        );
+    };
+    let tail = &rest[1..];
+    let default_tokens = if event == "user-prompt-submit" {
+        800
+    } else {
+        1200
+    };
+    let max_tokens: usize = parse_flag(tail, "--max-tokens", default_tokens)?;
+    let tag = flag_value(tail, "--tag");
+    let ttl: i64 = parse_flag(tail, "--ttl", 0)?;
+    let text_flag = flag_value(tail, "--text");
+    let format = flag_value(tail, "--format").unwrap_or_else(|| "json".to_string());
+    let plain = match format.as_str() {
+        "json" => false,
+        "plain" => true,
+        other => {
+            return Err(format!(
+                "unknown --format '{other}' (expected json or plain)"
+            ))
+        }
+    };
+    let stdin_json = read_hook_stdin_json();
+
+    match event {
+        "session-start" => {
+            let ctx = format_hook_context(file, "", max_tokens, tag.as_deref())?;
+            emit_hook_output("SessionStart", ctx, plain)
+        }
+        "user-prompt-submit" => {
+            let mut extra_parts: Vec<String> = Vec::new();
+            let mut j = 0;
+            while j < tail.len() {
+                if matches!(
+                    tail[j].as_str(),
+                    "--max-tokens" | "--tag" | "--ttl" | "--text" | "--format"
+                ) {
+                    j += 2;
+                } else {
+                    extra_parts.push(tail[j].clone());
+                    j += 1;
+                }
+            }
+            let prompt = first_str_field(&stdin_json, &["prompt", "user_prompt", "query"])
+                .unwrap_or_else(|| extra_parts.join(" "));
+            if prompt.trim().is_empty() {
+                return emit_hook_output("UserPromptSubmit", None, plain);
+            }
+            let ctx = format_hook_context(file, &prompt, max_tokens, tag.as_deref())?;
+            emit_hook_output("UserPromptSubmit", ctx, plain)
+        }
+        "pre-compact" => {
+            let summary = text_flag.or_else(|| {
+                first_str_field(
+                    &stdin_json,
+                    &["summary", "transcript_summary", "custom_instructions"],
+                )
+            });
+            if let Some(s) = summary {
+                let existing = read_file(file)?;
+                if find_duplicate(&existing.records, &s, now_unix()).is_none() {
+                    let mut rec = Record::new(RecordType::Episode, 0.65, ttl, s);
+                    if let Some(t) = &tag {
+                        rec.tags.push(t.clone());
+                    }
+                    rec.meta
+                        .push(("source".to_string(), "pre-compact-hook".to_string()));
+                    append_record(file, rec)?;
+                }
+            }
+            let ctx = format_hook_context(file, "", max_tokens, tag.as_deref())?;
+            emit_hook_output("PreCompact", ctx, plain)
+        }
+        other => Err(format!(
+            "unknown hook event '{other}' (expected session-start, user-prompt-submit, or pre-compact)"
+        )),
+    }
+}
+
+fn check_mcp_config(path: &Path, server_container: &str) -> &'static str {
+    if !path.exists() {
+        return "not found";
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "unreadable";
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return "invalid json";
+    };
+    if v.get(server_container)
+        .and_then(|s| s.get("larp-memory"))
+        .is_some()
+    {
+        "configured"
+    } else {
+        "present (larp-memory missing)"
+    }
+}
+
+fn check_claude_hooks(path: &Path) -> &'static str {
+    if !path.exists() {
+        return "not found";
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "unreadable";
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return "invalid json";
+    };
+    let has_session = v
+        .get("hooks")
+        .and_then(|h| h.get("SessionStart"))
+        .map(|x| x.to_string().contains("larp"))
+        .unwrap_or(false);
+    let has_compact = v
+        .get("hooks")
+        .and_then(|h| h.get("PreCompact"))
+        .map(|x| x.to_string().contains("larp"))
+        .unwrap_or(false);
+    match (has_session, has_compact) {
+        (true, true) => "configured (SessionStart + PreCompact)",
+        (true, false) => "partial (SessionStart only)",
+        (false, true) => "partial (PreCompact only)",
+        (false, false) => "present (no larp hooks)",
+    }
+}
+
+/// Inspect store health, writeability, MCP client configs, and hook wiring.
+fn run_doctor(file: &Path) -> Result<(), String> {
+    println!("larp doctor v{}", env!("CARGO_PKG_VERSION"));
+    let exists = file.exists();
+    let report = verify_file(file)?;
+    println!("file: {}", file.display());
+    if !exists {
+        println!("store: missing (will be created on first append)");
+    } else if report.torn {
+        println!(
+            "store: TORN ({} valid records, {} bad trailing bytes)",
+            report.total_records, report.bad_bytes
+        );
+    } else {
+        println!(
+            "store: ok (v{}, {} bytes, {} records, {} live)",
+            report.version, report.file_size, report.total_records, report.live_records
+        );
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", file.display()));
+    let writable = if exists {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(file)
+            .is_ok()
+    } else {
+        let parent = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parent.exists()
+            && !std::fs::metadata(parent)
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(true)
+    };
+    println!(
+        "writable: {} (lock: {})",
+        if writable { "yes" } else { "no" },
+        lock_path.display()
+    );
+    println!(
+        "mcp .mcp.json: {}",
+        check_mcp_config(Path::new(".mcp.json"), "mcpServers")
+    );
+    println!(
+        "mcp .cursor/mcp.json: {}",
+        check_mcp_config(Path::new(".cursor/mcp.json"), "mcpServers")
+    );
+    println!(
+        "mcp .vscode/mcp.json: {}",
+        check_mcp_config(Path::new(".vscode/mcp.json"), "servers")
+    );
+    println!(
+        "hooks .claude/settings.json: {}",
+        check_claude_hooks(Path::new(".claude/settings.json"))
+    );
+    if report.torn {
+        return Err("store has a torn tail; run `larp repair`".to_string());
+    }
+    println!("doctor: healthy");
+    Ok(())
+}
+
+/// Add SessionStart and PreCompact hooks into `.claude/settings.json`
+/// without overwriting existing hooks or malformed JSON files.
+fn write_claude_hooks(path: &Path, file_abs: &str) -> Result<String, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&text).map_err(|_| {
+            format!(
+                "{} exists but is not valid JSON; hooks not modified.",
+                path.display()
+            )
+        })?
+    } else {
+        serde_json::json!({})
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object; not modified.", path.display()))?;
+    let hooks = root_obj
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "hooks field is not a JSON object".to_string())?;
+
+    let quoted_file = shlex_quote(file_abs);
+    let mut changed = false;
+    for (event, subcmd) in [
+        ("SessionStart", "session-start"),
+        ("PreCompact", "pre-compact"),
+    ] {
+        let cmd = format!("larp --file {quoted_file} hook {subcmd}");
+        let arr = hooks
+            .entry(event)
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("hooks.{event} is not an array"))?;
+        let already = arr.iter().any(|entry| {
+            entry
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|hs| {
+                    hs.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| c.contains("larp") && c.contains(subcmd))
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if !already {
+            arr.push(serde_json::json!({
+                "hooks": [{
+                    "type": "command",
+                    "command": cmd
+                }]
+            }));
+            changed = true;
+        }
+    }
+    if changed {
+        let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+        std::fs::write(path, text + "\n").map_err(|e| e.to_string())?;
+        Ok(format!("wrote hooks to {}", path.display()))
+    } else {
+        Ok(format!("hooks already configured in {}", path.display()))
+    }
+}
+
+fn shlex_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'))
+    {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
 }

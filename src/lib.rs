@@ -2249,6 +2249,237 @@ fn span_matches(span: &str, term: &str) -> bool {
     }
 }
 
+// ---------- Zero-allocation ASCII Porter Stemmer ----------
+
+const MAX_STEM_WORD: usize = 64;
+
+fn is_cons(b: &[u8], i: usize) -> bool {
+    match b[i] {
+        b'a' | b'e' | b'i' | b'o' | b'u' => false,
+        b'y' => i == 0 || !is_cons(b, i - 1),
+        _ => true,
+    }
+}
+
+/// Number of VC (vowel-consonant) transitions in `b[..end]`.
+fn measure(b: &[u8], end: usize) -> usize {
+    let mut m = 0usize;
+    let mut i = 0usize;
+    while i < end && is_cons(b, i) {
+        i += 1;
+    }
+    while i < end {
+        while i < end && !is_cons(b, i) {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        while i < end && is_cons(b, i) {
+            i += 1;
+        }
+        m += 1;
+    }
+    m
+}
+
+fn has_vowel(b: &[u8], end: usize) -> bool {
+    (0..end).any(|i| !is_cons(b, i))
+}
+
+fn ends_double_cons(b: &[u8], end: usize) -> bool {
+    end >= 2 && b[end - 1] == b[end - 2] && is_cons(b, end - 1)
+}
+
+fn is_cvc(b: &[u8], end: usize) -> bool {
+    end >= 3
+        && is_cons(b, end - 1)
+        && !is_cons(b, end - 2)
+        && is_cons(b, end - 3)
+        && !matches!(b[end - 1], b'w' | b'x' | b'y')
+}
+
+fn ends_with(b: &[u8], end: usize, suf: &[u8]) -> bool {
+    end >= suf.len() && &b[end - suf.len()..end] == suf
+}
+
+fn replace_suffix(b: &mut [u8], end: &mut usize, suf_len: usize, rep: &[u8]) {
+    let stem_len = *end - suf_len;
+    b[stem_len..stem_len + rep.len()].copy_from_slice(rep);
+    *end = stem_len + rep.len();
+}
+
+fn porter_step1ab(b: &mut [u8], end: &mut usize) {
+    if ends_with(b, *end, b"sses") {
+        *end -= 2;
+    } else if ends_with(b, *end, b"ies") {
+        replace_suffix(b, end, 3, b"i");
+    } else if !ends_with(b, *end, b"ss") && ends_with(b, *end, b"s") {
+        *end -= 1;
+    }
+    let mut second_or_third = false;
+    if ends_with(b, *end, b"eed") {
+        if measure(b, *end - 3) > 0 {
+            *end -= 1;
+        }
+    } else if ends_with(b, *end, b"ed") && has_vowel(b, *end - 2) {
+        *end -= 2;
+        second_or_third = true;
+    } else if ends_with(b, *end, b"ing") && has_vowel(b, *end - 3) {
+        *end -= 3;
+        second_or_third = true;
+    }
+    if second_or_third {
+        if ends_with(b, *end, b"at") || ends_with(b, *end, b"bl") || ends_with(b, *end, b"iz") {
+            b[*end] = b'e';
+            *end += 1;
+        } else if ends_double_cons(b, *end) && !matches!(b[*end - 1], b'l' | b's' | b'z') {
+            *end -= 1;
+        } else if measure(b, *end) == 1 && is_cvc(b, *end) {
+            b[*end] = b'e';
+            *end += 1;
+        }
+    }
+    // Step 1c: y -> i only when preceded by a consonant (Snowball/Porter2 fix,
+    // so "deploy"/"deployment" and "play"/"player" stay aligned).
+    if ends_with(b, *end, b"y") && *end >= 2 && is_cons(b, *end - 2) && has_vowel(b, *end - 1) {
+        b[*end - 1] = b'i';
+    }
+}
+
+fn apply_suffix_table(b: &mut [u8], end: &mut usize, min_measure: usize, rules: &[(&[u8], &[u8])]) {
+    for &(suf, rep) in rules {
+        if ends_with(b, *end, suf) {
+            let stem_len = *end - suf.len();
+            if measure(b, stem_len) > min_measure {
+                replace_suffix(b, end, suf.len(), rep);
+            }
+            return;
+        }
+    }
+}
+
+fn porter_step2_to_5(b: &mut [u8], end: &mut usize) {
+    const STEP2: &[(&[u8], &[u8])] = &[
+        (b"ational", b"ate"),
+        (b"tional", b"tion"),
+        (b"enci", b"ence"),
+        (b"anci", b"ance"),
+        (b"izer", b"ize"),
+        (b"abli", b"able"),
+        (b"alli", b"al"),
+        (b"entli", b"ent"),
+        (b"eli", b"e"),
+        (b"ousli", b"ous"),
+        (b"ization", b"ize"),
+        (b"ation", b"ate"),
+        (b"ator", b"ate"),
+        (b"alism", b"al"),
+        (b"iveness", b"ive"),
+        (b"fulness", b"ful"),
+        (b"ousness", b"ous"),
+        (b"aliti", b"al"),
+        (b"iviti", b"ive"),
+        (b"biliti", b"ble"),
+    ];
+    apply_suffix_table(b, end, 0, STEP2);
+
+    const STEP3: &[(&[u8], &[u8])] = &[
+        (b"icate", b"ic"),
+        (b"ative", b""),
+        (b"alize", b"al"),
+        (b"iciti", b"ic"),
+        (b"ical", b"ic"),
+        (b"ful", b""),
+        (b"ness", b""),
+    ];
+    apply_suffix_table(b, end, 0, STEP3);
+
+    const STEP4: &[&[u8]] = &[
+        b"al", b"ance", b"ence", b"er", b"ic", b"able", b"ible", b"ant", b"ement", b"ment", b"ent",
+        b"ou", b"ism", b"ate", b"iti", b"ous", b"ive", b"ize",
+    ];
+    let mut handled4 = false;
+    for &suf in STEP4 {
+        if ends_with(b, *end, suf) {
+            let stem_len = *end - suf.len();
+            if measure(b, stem_len) > 1 {
+                *end = stem_len;
+            }
+            handled4 = true;
+            break;
+        }
+    }
+    if !handled4 && ends_with(b, *end, b"ion") {
+        let stem_len = *end - 3;
+        if stem_len > 0 && matches!(b[stem_len - 1], b's' | b't') && measure(b, stem_len) > 1 {
+            *end = stem_len;
+        }
+    }
+
+    if ends_with(b, *end, b"e") {
+        let m = measure(b, *end - 1);
+        if m > 1 || (m == 1 && !is_cvc(b, *end - 1)) {
+            *end -= 1;
+        }
+    }
+    if *end >= 2 && b[*end - 1] == b'l' && ends_double_cons(b, *end) && measure(b, *end) > 1 {
+        *end -= 1;
+    }
+}
+
+/// Compute an ASCII lowercase Porter stem into a fixed stack buffer.
+/// Returns `None` for non-ASCII, non-alphabetic, <3-char, or >64-char words.
+pub fn porter_stem_ascii(word: &str) -> Option<([u8; MAX_STEM_WORD], usize)> {
+    let bytes = word.as_bytes();
+    if bytes.len() < 3 || bytes.len() > MAX_STEM_WORD || !bytes.iter().all(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    let mut buf = [0u8; MAX_STEM_WORD];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let mut end = bytes.len();
+    porter_step1ab(&mut buf, &mut end);
+    porter_step2_to_5(&mut buf, &mut end);
+    Some((buf, end))
+}
+
+#[derive(Clone, Copy)]
+enum SpanMatch {
+    None,
+    Exact,
+    Stem,
+}
+
+fn classify_span_match(
+    span: &str,
+    term: &str,
+    term_stem: Option<&([u8; MAX_STEM_WORD], usize)>,
+) -> SpanMatch {
+    if span_matches(span, term) {
+        return SpanMatch::Exact;
+    }
+    if let Some((t_buf, t_len)) = term_stem {
+        let sb = span.as_bytes();
+        // Fast pre-filter: Porter stemming never alters the first ASCII letter,
+        // and for words >= 4 chars it never alters the second ASCII letter either.
+        if sb.len() >= 3 && sb[0].to_ascii_lowercase() == term.as_bytes()[0] {
+            if sb.len() >= 4 && term.len() >= 4 && sb[1].to_ascii_lowercase() != term.as_bytes()[1]
+            {
+                return SpanMatch::None;
+            }
+            if let Some((s_buf, s_len)) = porter_stem_ascii(span) {
+                if s_buf[..s_len] == t_buf[..*t_len] {
+                    return SpanMatch::Stem;
+                }
+            }
+        }
+    }
+    SpanMatch::None
+}
+
 /// Per-type salience half-life in days (#72): how long it takes a
 /// record's ranking salience to halve from age alone. Episodes fade
 /// fastest (90 days, as before — most episode detail is never needed
@@ -2399,13 +2630,16 @@ fn search_impl<'a>(
         return out;
     }
     // BM25 (k1 = 1.2, b = 0.75). Rare terms score higher than common
-    // ones, so "zstd" outweighs "the". One pass over the documents
-    // collects per-document term counts, document lengths, and document
-    // frequencies for the query terms only — no per-document allocation,
-    // which is what keeps this fast on large files.
+    // ones, so "zstd" outweighs "the". Exact word matches score 1.0,
+    // while Porter-stemmed morphological matches score 0.75 so exact
+    // wording always ranks ahead of inflections. One pass over the
+    // documents collects per-document weighted term counts, document
+    // lengths, and document frequencies for the query terms only.
     let n = unique_terms.len();
+    let term_stems: Vec<Option<([u8; MAX_STEM_WORD], usize)>> =
+        unique_terms.iter().map(|t| porter_stem_ascii(t)).collect();
     let mut doc_lens: Vec<usize> = Vec::with_capacity(live.len());
-    let mut counts: Vec<u32> = vec![0; live.len() * n];
+    let mut counts: Vec<f64> = vec![0.0; live.len() * n];
     let mut df: Vec<usize> = vec![0; n];
     let mut seen = vec![false; n];
     let mut total_len = 0usize;
@@ -2415,8 +2649,13 @@ fn search_impl<'a>(
         for span in word_spans(&r.text) {
             len += 1;
             for (j, term) in unique_terms.iter().enumerate() {
-                if span_matches(span, term) {
-                    counts[i * n + j] += 1;
+                let w = match classify_span_match(span, term, term_stems[j].as_ref()) {
+                    SpanMatch::None => 0.0,
+                    SpanMatch::Exact => 1.0,
+                    SpanMatch::Stem => 0.75,
+                };
+                if w > 0.0 {
+                    counts[i * n + j] += w;
                     if !seen[j] {
                         seen[j] = true;
                         touched.push(j);
@@ -2444,7 +2683,7 @@ fn search_impl<'a>(
         let doc_len = doc_lens[i] as f64;
         let mut bm = 0.0;
         for j in 0..n {
-            let count = counts[i * n + j] as f64;
+            let count = counts[i * n + j];
             if count == 0.0 {
                 continue;
             }
@@ -2896,6 +3135,103 @@ pub fn recall_tagged<'a>(
     now: i64,
 ) -> (Vec<Scored<'a>>, usize) {
     recall_impl(records, query, max_tokens, Some(tag), now)
+}
+
+/// Recall records matching any of `queries`, deduplicated by record id and
+/// ranked by combined score within a single shared token budget while
+/// respecting `opts` (filters, truncation, chunking, MMR, pruning, etc.).
+pub fn recall_batch_with<'a>(
+    records: &'a [Record],
+    queries: &[&str],
+    max_tokens: usize,
+    opts: &RecallOptions,
+    now: i64,
+) -> (Vec<Scored<'a>>, usize) {
+    let non_empty: Vec<&str> = queries
+        .iter()
+        .copied()
+        .filter(|q| !tokenize(q).is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return recall_with(records, "", max_tokens, opts, None, None, now);
+    }
+    if non_empty.len() == 1 {
+        return recall_with(records, non_empty[0], max_tokens, opts, None, None, now);
+    }
+    let mut by_id: HashMap<u64, (&'a Record, f64)> = HashMap::new();
+    for &q in &non_empty {
+        for s in search_impl(records, q, &opts.filter, now) {
+            by_id
+                .entry(s.record.id)
+                .and_modify(|e| e.1 += s.score)
+                .or_insert((s.record, s.score));
+        }
+    }
+    let mut ranked: Vec<Scored<'a>> = by_id
+        .into_values()
+        .map(|(record, score)| Scored {
+            record,
+            score,
+            cap_chars: None,
+            cost_tokens: 0,
+            chunk: None,
+        })
+        .collect();
+    if opts.recency_boost || !opts.pin_ids.is_empty() {
+        for s in ranked.iter_mut() {
+            if opts.recency_boost && s.record.rtype != RecordType::Episode {
+                s.score *= recency_factor(s.record.timestamp, now);
+            }
+            if opts.pin_ids.contains(&s.record.id) {
+                s.score *= PIN_BOOST;
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.record.id.cmp(&a.record.id))
+    });
+    if opts.value_density {
+        ranked.sort_by(|a, b| {
+            let da = a.score / a.record.est_tokens_capped(opts.max_record_chars).max(1) as f64;
+            let db = b.score / b.record.est_tokens_capped(opts.max_record_chars).max(1) as f64;
+            db.total_cmp(&da)
+        });
+    }
+    let combined_query = non_empty.join(" ");
+    let (mut picked, mut used) = fill_budget(ranked, max_tokens, opts, &combined_query, now);
+    if opts.prune {
+        let before = picked.len();
+        picked = prune_covered(picked, &combined_query);
+        if picked.len() != before {
+            used = picked.iter().map(|s| s.cost_tokens).sum();
+        }
+    }
+    if opts.mmr {
+        let lambda = if (0.0..=1.0).contains(&opts.mmr_lambda) && opts.mmr_lambda > 0.0 {
+            opts.mmr_lambda
+        } else {
+            MMR_LAMBDA_DEFAULT
+        };
+        picked = mmr_reorder(picked, lambda);
+    }
+    (picked, used)
+}
+
+/// Simple batch recall wrapper with optional tag filter.
+pub fn recall_batch<'a>(
+    records: &'a [Record],
+    queries: &[&str],
+    max_tokens: usize,
+    tag: Option<&str>,
+    now: i64,
+) -> (Vec<Scored<'a>>, usize) {
+    let opts = RecallOptions {
+        filter: Filter::tag(tag),
+        ..Default::default()
+    };
+    recall_batch_with(records, queries, max_tokens, &opts, now)
 }
 
 // --- Hybrid recall (v1.4): BM25 + vector, fused by RRF -----------------
@@ -6394,6 +6730,217 @@ pub fn parse_markdown(md: &str) -> Vec<MarkdownMemory> {
     out
 }
 
+/// Structure-aware Markdown chunk with heading breadcrumb metadata and
+/// optional fenced code blocks, bounded by `max_chunk_bytes`.
+pub struct MarkdownChunk {
+    pub text: String,
+    pub tags: Vec<String>,
+    pub meta: Vec<(String, String)>,
+}
+
+fn split_to_byte_limit(text: &str, max_bytes: usize, by_lines: bool) -> Vec<String> {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return vec![text.to_string()];
+    }
+    let sep = if by_lines { '\n' } else { ' ' };
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for piece in text.split(sep) {
+        let extra = if cur.is_empty() { 0 } else { 1 };
+        if !cur.is_empty() && cur.len() + extra + piece.len() > max_bytes {
+            parts.push(std::mem::take(&mut cur));
+        }
+        if piece.len() > max_bytes {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            let mut start = 0usize;
+            while start < piece.len() {
+                let mut end = (start + max_bytes).min(piece.len());
+                while end > start && !piece.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == start {
+                    end = piece[start..]
+                        .char_indices()
+                        .nth(1)
+                        .map(|(i, _)| start + i)
+                        .unwrap_or(piece.len());
+                }
+                parts.push(piece[start..end].to_string());
+                start = end;
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push(sep);
+        }
+        cur.push_str(piece);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn push_chunk(
+    text: &str,
+    headings: &[(usize, String, Option<String>)],
+    code_lang: Option<&str>,
+    max_chunk_bytes: usize,
+    out: &mut Vec<MarkdownChunk>,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || ["---", "***", "___"].contains(&trimmed) {
+        return;
+    }
+    let mut tags = Vec::new();
+    if let Some((_, _, Some(slug))) = headings.last() {
+        tags.push(slug.clone());
+    }
+    let mut meta = Vec::new();
+    if !headings.is_empty() {
+        let section: Vec<&str> = headings
+            .iter()
+            .map(|(_, title, _)| title.as_str())
+            .collect();
+        meta.push(("section".to_string(), section.join(" > ")));
+    }
+    if let Some(lang) = code_lang {
+        tags.push("code".to_string());
+        if let Some(l) = heading_tag(lang) {
+            if !tags.contains(&l) {
+                tags.push(l);
+            }
+        }
+        meta.push(("kind".to_string(), "code".to_string()));
+        if !lang.is_empty() {
+            meta.push(("lang".to_string(), lang.to_string()));
+        }
+    }
+    for part in split_to_byte_limit(trimmed, max_chunk_bytes, code_lang.is_some()) {
+        if !part.trim().is_empty() {
+            out.push(MarkdownChunk {
+                text: part,
+                tags: tags.clone(),
+                meta: meta.clone(),
+            });
+        }
+    }
+}
+
+/// Parse Markdown into structure-aware chunks, preserving heading
+/// hierarchy breadcrumbs (`section` metadata) and optionally indexing
+/// fenced code blocks while capping each chunk to `max_chunk_bytes`
+/// (`0` disables size splitting).
+pub fn parse_markdown_chunks(
+    md: &str,
+    max_chunk_bytes: usize,
+    include_code: bool,
+) -> Vec<MarkdownChunk> {
+    let mut out = Vec::new();
+    let mut headings: Vec<(usize, String, Option<String>)> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut block: Vec<String> = Vec::new();
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("```")
+            .or_else(|| trimmed.strip_prefix("~~~"))
+        {
+            if !in_fence {
+                if !block.is_empty() {
+                    push_chunk(&block.join(" "), &headings, None, max_chunk_bytes, &mut out);
+                    block.clear();
+                }
+                in_fence = true;
+                fence_lang = rest.trim().to_string();
+                code_lines.clear();
+            } else {
+                if include_code && !code_lines.is_empty() {
+                    push_chunk(
+                        &code_lines.join("\n"),
+                        &headings,
+                        Some(&fence_lang),
+                        max_chunk_bytes,
+                        &mut out,
+                    );
+                }
+                in_fence = false;
+                fence_lang.clear();
+                code_lines.clear();
+            }
+            continue;
+        }
+        if in_fence {
+            if include_code {
+                code_lines.push(line.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !block.is_empty() {
+                push_chunk(&block.join(" "), &headings, None, max_chunk_bytes, &mut out);
+                block.clear();
+            }
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            let title = trimmed[level..].trim().to_string();
+            while headings.last().is_some_and(|(l, _, _)| *l >= level) {
+                headings.pop();
+            }
+            if !title.is_empty() {
+                let slug = heading_tag(&title);
+                headings.push((level, title, slug));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !block.is_empty() {
+                push_chunk(&block.join(" "), &headings, None, max_chunk_bytes, &mut out);
+                block.clear();
+            }
+            continue;
+        }
+        let mut s = trimmed;
+        let mut is_list = false;
+        for marker in ["- ", "* ", "+ "] {
+            if let Some(rest) = s.strip_prefix(marker) {
+                s = rest;
+                is_list = true;
+                break;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("> ") {
+            s = rest;
+        }
+        if is_list {
+            if !block.is_empty() {
+                push_chunk(&block.join(" "), &headings, None, max_chunk_bytes, &mut out);
+                block.clear();
+            }
+            push_chunk(s, &headings, None, max_chunk_bytes, &mut out);
+        } else {
+            block.push(s.to_string());
+        }
+    }
+    if !block.is_empty() {
+        push_chunk(&block.join(" "), &headings, None, max_chunk_bytes, &mut out);
+    }
+    if in_fence && include_code && !code_lines.is_empty() {
+        push_chunk(
+            &code_lines.join("\n"),
+            &headings,
+            Some(&fence_lang),
+            max_chunk_bytes,
+            &mut out,
+        );
+    }
+    out
+}
+
 // ---------- JSONL interchange ----------
 
 use serde::{Deserialize, Serialize};
@@ -7085,5 +7632,27 @@ mod tests {
                 .iter()
                 .any(|s| s.record.id == 2)
         );
+    }
+
+    #[test]
+    fn porter_stemmer_vectors() {
+        let stem = |w: &str| {
+            let (b, len) = porter_stem_ascii(w).unwrap();
+            std::str::from_utf8(&b[..len]).unwrap().to_string()
+        };
+        assert_eq!(stem("deploy"), "deploy");
+        assert_eq!(stem("deployed"), "deploy");
+        assert_eq!(stem("deploying"), "deploy");
+        assert_eq!(stem("deployment"), "deploy");
+        assert_eq!(stem("caching"), "cach");
+        assert_eq!(stem("cached"), "cach");
+        assert_eq!(stem("cache"), "cach");
+        assert_eq!(stem("migrating"), "migrat");
+        assert_eq!(stem("migration"), "migrat");
+        assert_eq!(stem("retries"), "retri");
+        assert_eq!(stem("retry"), "retri");
+        assert_eq!(stem("rust"), "rust");
+        assert_eq!(stem("trust"), "trust");
+        assert_ne!(stem("rust"), stem("trust"));
     }
 }
